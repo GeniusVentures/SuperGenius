@@ -1,4 +1,5 @@
 #include "crdt/graphsync_dagsyncer.hpp"
+#include "crdt/cold_read_fallback.hpp"
 #include "outcome/outcome.hpp"
 
 #include <ipfs_lite/ipld/impl/ipld_node_impl.hpp>
@@ -25,6 +26,45 @@ namespace
     // peer (120s x N). Expiring here fails the fetch; the datastore's failed-root
     // retry ladder reschedules it with backoff while the worker keeps serving.
     constexpr auto kTotalFetchTimeout = std::chrono::seconds( 20 );
+
+    // D-03 (v1.1 Phase 9): cold-precedence over the peer leg's
+    // not-found-shaped terminal errors. A recorded cold classification of
+    // Corrupt/Unauthorized/TemporarilyUnavailable outranks
+    // CID_NOT_FOUND/ROUTE_NOT_FOUND - a transport-shaped cold failure must
+    // never surface as an authoritative miss (SC1). Precedence
+    // Corrupt > Unauthorized > TemporarilyUnavailable is already resolved
+    // inside the chain service; the status handed here is its final
+    // aggregate. A cold NotFound NEVER overrides the peer error (SC1:
+    // only definitive absence everywhere is NotFound), and neither does
+    // any cold classification override TIMED_OUT / PEER_BLACKLISTED /
+    // DAGSYNCER_NOT_STARTED - those keep their distinct meanings.
+    sgns::crdt::GraphsyncDAGSyncer::Error ApplyColdPrecedence( sgns::crdt::GraphsyncDAGSyncer::Error peer_error,
+                                                               bool                                    cold_classified,
+                                                               const sgns::crdt::ColdReadStatus      &cold_status )
+    {
+        using Error      = sgns::crdt::GraphsyncDAGSyncer::Error;
+        using ColdStatus = sgns::crdt::ColdReadStatus;
+        if ( !cold_classified )
+        {
+            return peer_error;
+        }
+        if ( peer_error != Error::CID_NOT_FOUND && peer_error != Error::ROUTE_NOT_FOUND )
+        {
+            return peer_error;
+        }
+        switch ( cold_status.cls )
+        {
+            case ColdStatus::Class::Corrupt:
+                return Error::COLD_STORAGE_CORRUPT;
+            case ColdStatus::Class::Unauthorized:
+                return Error::COLD_STORAGE_UNAUTHORIZED;
+            case ColdStatus::Class::TemporarilyUnavailable:
+                return Error::COLD_STORAGE_TEMPORARILY_UNAVAILABLE;
+            case ColdStatus::Class::NotFound:
+                return peer_error; // cold NotFound never overrides (SC1)
+        }
+        return peer_error;
+    }
 }
 
 OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, GraphsyncDAGSyncer::Error, e )
@@ -45,24 +85,129 @@ OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, GraphsyncDAGSyncer::Error, e )
             return "The graphsync member is null";
         case sgns::crdt::GraphsyncDAGSyncer::Error::HOST_IS_NULL:
             return "The host member is null";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::COLD_STORAGE_TEMPORARILY_UNAVAILABLE:
+            return "Cold storage is temporarily unavailable (transport/outage/timeout)";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::COLD_STORAGE_CORRUPT:
+            return "Cold storage returned bytes that failed CID verification";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::COLD_STORAGE_UNAUTHORIZED:
+            return "Cold storage rejected the request (authentication/permission failure)";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::HISTORY_PRUNED_LOCALLY:
+            return "History was pruned on this node (node-local prune evidence)";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::PRUNE_EVIDENCE_CORRUPT:
+            return "Prune evidence marker failed to decode (failing closed)";
     }
     return "Unknown error";
 }
 
 namespace sgns::crdt
 {
+    ColdServeDagService::ColdServeDagService(
+        std::shared_ptr<ipfs_lite::ipfs::merkledag::MerkleDagService> inner,
+        ColdReadFallback                                                           *hook )
+        : inner_( std::move( inner ) ), hook_( hook )
+    {
+        BOOST_ASSERT_MSG( inner_ != nullptr, "cold-serve wrapper requires a non-null inner dag service" );
+    }
+
+    IPFS::outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> ColdServeDagService::getNode(
+        const CID &cid ) const
+    {
+        // Hot-first delegation (SC2): the wrapper never waits - a wait here
+        // pins the pubsub host's single thread and freezes the whole node.
+        auto node = inner_->getNode( cid );
+        if ( node.has_error() && hook_ != nullptr )
+        {
+            // D-05: fire-and-forget try-op - one coalesced re-warm per CID
+            // on the bounded executor; the failure returns UNCHANGED so the
+            // responder completes the request negatively NOW (RS_NOT_FOUND,
+            // the honest don't-have). The peer's retry ladder finds the
+            // re-warmed block hot.
+            (void)hook_->EnqueueRewarm( cid );
+        }
+        return node;
+    }
+
+    IPFS::outcome::result<size_t> ColdServeDagService::select(
+        gsl::span<const uint8_t>                                                    root_cid,
+        gsl::span<const uint8_t>                                                    selector,
+        std::function<bool( std::shared_ptr<const ipfs_lite::ipld::IPLDNode> node )> handler ) const
+    {
+        // Whole-call delegation: select errors keep today's
+        // RS_REQUEST_FAILED internal shape - no regression (D-06).
+        return inner_->select( root_cid, selector, std::move( handler ) );
+    }
+
+    IPFS::outcome::result<void> ColdServeDagService::addNode(
+        std::shared_ptr<const ipfs_lite::ipld::IPLDNode> node )
+    {
+        return inner_->addNode( std::move( node ) );
+    }
+
+    IPFS::outcome::result<void> ColdServeDagService::removeNode( const CID &cid )
+    {
+        return inner_->removeNode( cid );
+    }
+
+    IPFS::outcome::result<void> ColdServeDagService::markResolved( const CID &cid )
+    {
+        return inner_->markResolved( cid );
+    }
+
+    IPFS::outcome::result<bool> ColdServeDagService::isResolved( const CID &cid ) const
+    {
+        return inner_->isResolved( cid );
+    }
+
+    IPFS::outcome::result<std::shared_ptr<ipfs_lite::ipfs::merkledag::Leaf>> ColdServeDagService::fetchGraph(
+        const CID &cid ) const
+    {
+        return inner_->fetchGraph( cid );
+    }
+
+    IPFS::outcome::result<std::shared_ptr<ipfs_lite::ipfs::merkledag::Leaf>> ColdServeDagService::fetchGraphOnDepth(
+        const CID &cid,
+        uint64_t   depth ) const
+    {
+        return inner_->fetchGraphOnDepth( cid, depth );
+    }
+
     // Test-only blacklist backoff override (milliseconds); 0 == production formula.
     // Default-initialized to 0 so an unconfigured process keeps production durations.
     std::atomic<uint64_t> GraphsyncDAGSyncer::blacklist_backoff_override_ms_for_test_{ 0 };
 
+    // [v1.2 Phase 19] Test-only cold-serve interrupt hook: nullptr in
+    // production (zero cost); armed/cleared only by test fixtures while no
+    // serve is in flight (plain storage, not synchronized - the TxPruner
+    // cycle_interrupt_hook_for_test_ posture).
+    std::function<bool( int )> GraphsyncDAGSyncer::cold_serve_interrupt_hook_for_test_;
+
+    void GraphsyncDAGSyncer::SetColdServeInterruptForTest( std::function<bool( int step )> hook )
+    {
+        // TEST-ONLY seam (see header): inert (nullptr) in production; a
+        // fixture must clear it in its destructor so a hook armed by a
+        // failing case never leaks further.
+        cold_serve_interrupt_hook_for_test_ = std::move( hook );
+    }
+
+    bool GraphsyncDAGSyncer::ColdServeInterruptRequested( int step ) const
+    {
+        if ( cold_serve_interrupt_hook_for_test_ == nullptr )
+        {
+            return false;
+        }
+        return cold_serve_interrupt_hook_for_test_( step );
+    }
+
     GraphsyncDAGSyncer::GraphsyncDAGSyncer( std::shared_ptr<IpfsDatastore> block_datastore,
                                             std::shared_ptr<Graphsync>     graphsync,
-                                            std::shared_ptr<libp2p::Host>  host ) :
+                                            std::shared_ptr<libp2p::Host>  host,
+                                            std::shared_ptr<class ColdReadFallback> cold_read_hook ) :
         block_datastore_( block_datastore ),
         dagService_(
             std::make_shared<ipfs_lite::ipfs::merkledag::MerkleDagServiceImpl>( std::move( block_datastore ) ) ),
         graphsync_( std::move( graphsync ) ),
-        host_( std::move( host ) )
+        host_( std::move( host ) ),
+        cold_read_hook_( std::move( cold_read_hook ) )
     {
         logger_->debug( "GraphSyncer created {} ", reinterpret_cast<size_t>( this ) );
     }
@@ -224,6 +369,37 @@ namespace sgns::crdt
 
     outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GraphsyncDAGSyncer::getNode( const CID &cid ) const
     {
+        // D-06 (v1.2 Phase 15): the general 1-arg virtual is a thin delegate -
+        // the unbounded sentinel makes the per-CID budget check inside the core
+        // a no-op, so every non-walk caller keeps today's fetch behavior
+        // byte-for-byte.
+        return GetNodeWithRouteBudget( cid, kUnboundedPeerFailoverBudget );
+    }
+
+    outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GraphsyncDAGSyncer::getNode(
+        const CID &cid, uint32_t peer_failover_budget ) const
+    {
+        // D-06 (v1.2 Phase 15): the walk-passed bounded overload (see the
+        // header's kForcedWalkPeerFailoverPerCid derivation). No resolution
+        // semantics of its own - the core owns the whole hot->cold->peers
+        // chain; only the peer leg's distinct-peer fan-out is capped.
+        return GetNodeWithRouteBudget( cid, peer_failover_budget );
+    }
+
+    std::optional<PruneEvidenceClass> GraphsyncDAGSyncer::LookupPruneEvidence( const CID &cid ) const
+    {
+        if ( cold_read_hook_ == nullptr )
+        {
+            // The walk's surface-availability signal (D-05): nullopt = cold
+            // disabled = preserve the legacy sealed+missing skip.
+            return std::nullopt;
+        }
+        return cold_read_hook_->LookupPruneEvidence( cid );
+    }
+
+    outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GraphsyncDAGSyncer::GetNodeWithRouteBudget(
+        const CID &cid, uint32_t peer_failover_budget ) const
+    {
         auto node = GrabCIDBlock( cid );
 
         if ( !node.has_error() )
@@ -244,9 +420,72 @@ namespace sgns::crdt
             return node;
         }
 
-        BOOST_OUTCOME_TRY( auto route_keys, GetRouteKeys( cid ) );
+        // D-01 (v1.1 Phase 9): COLD BEFORE PEERS - after both hot attempts
+        // miss, resolve through the cold chain (LocalBlockStore ->
+        // S3BlockStore) BEFORE any peer request. A cold hit serves
+        // directly; any cold miss or failure is logged + counted by the
+        // service and falls through to the peer leg unchanged (D-03). The
+        // synchronous fetch is bounded by existing worker tolerance
+        // (09-RESEARCH §7.2: peer fetches already occupy this worker up to
+        // kTotalFetchTimeout; a transport fault fails fast and falls
+        // through, so the worker is never parked on a dead s3d).
+        ColdReadStatus cold_classification{};
+        bool           cold_classified = false;
+        node = FetchNodeFromColdStorage( cid, node, &cold_classified, &cold_classification );
+
+        if ( ColdServeInterruptRequested( kInterruptAfterColdFetch ) )
+        {
+            // Observation seam (v1.2 Phase 19, X9): fires after the cold
+            // fetch resolved (either outcome), BEFORE the success return
+            // and the SERVE-04 terminality check - the point where the
+            // refusal vocabulary must stay distinct from not-found and
+            // never fall through to peers. true = abort (the seam
+            // contract): a resolved node is dropped (CID_NOT_FOUND), an
+            // error propagates as-is without terminality classification.
+            if ( node.has_error() )
+            {
+                return node.as_failure();
+            }
+            return outcome::failure( Error::CID_NOT_FOUND );
+        }
+
+        if ( !node.has_error() )
+        {
+            logger_->debug( "Return node for CID {} instance={}",
+                            cid.toString().value(),
+                            reinterpret_cast<size_t>( this ) );
+            return node;
+        }
+
+        // SERVE-04 (v1.2 Phase 15): node-local terminality - the two
+        // evidence-based refusals NEVER fall through to the peer leg
+        // (evidence outranks peers, not just bytes: a peer fetch would
+        // resurrect the very history this node deliberately erased - the
+        // resurrection bug this phase kills). GetNodeWithoutRequest needs
+        // no such check: it returns the cold-leg result directly.
+        if ( node.error() == Error::HISTORY_PRUNED_LOCALLY || node.error() == Error::PRUNE_EVIDENCE_CORRUPT )
+        {
+            return node.as_failure();
+        }
+
+        auto route_keys_result = GetRouteKeys( cid );
+        if ( route_keys_result.has_error() )
+        {
+            // D-03: no peer route at all - surface the not-found-shaped
+            // terminal error with cold precedence applied.
+            return outcome::failure(
+                ApplyColdPrecedence( Error::ROUTE_NOT_FOUND, cold_classified, cold_classification ) );
+        }
+        auto route_keys = std::move( route_keys_result.value() );
 
         const auto fetch_deadline = std::chrono::steady_clock::now() + kTotalFetchTimeout;
+
+        // D-06 (v1.2 Phase 15): per-CID peer-failover budget - a peer counts
+        // as ATTEMPTED once its request passes the blacklist and suppression
+        // gates and RequestNode initiates. The unbounded sentinel (the 1-arg
+        // virtual's delegate) can never reach the budget, so general callers
+        // are unaffected.
+        uint32_t attempted_peers = 0;
 
         for ( const auto peer_key : route_keys )
         {
@@ -255,7 +494,8 @@ namespace sgns::crdt
                 logger_->error( "Fetch for CID {} abandoned: total budget of {}s exhausted across route peers",
                                 cid.toString().value(),
                                 std::chrono::duration_cast<std::chrono::seconds>( kTotalFetchTimeout ).count() );
-                return outcome::failure( Error::ROUTE_NOT_FOUND );
+                return outcome::failure(
+                    ApplyColdPrecedence( Error::ROUTE_NOT_FOUND, cold_classified, cold_classification ) );
             }
 
             BOOST_OUTCOME_TRY( auto peerEntry, GetPeerById( peer_key ) );
@@ -275,6 +515,21 @@ namespace sgns::crdt
                                 cid.toString().value() );
                 continue;
             }
+
+            // D-06 (v1.2 Phase 15): at the budget, stop walking routes -
+            // log + fall into the existing terminal path below (the "No
+            // usable route candidates left" ApplyColdPrecedence return; no
+            // new error shape at this layer - the forced walk maps
+            // exhaustion onto its distinct walk-gap abort).
+            if ( attempted_peers == peer_failover_budget )
+            {
+                logger_->error( "Fetch for CID {} abandoned: per-CID peer-failover budget of {} exhausted - "
+                                "recovery is exhausted",
+                                cid.toString().value(),
+                                peer_failover_budget );
+                break;
+            }
+            ++attempted_peers;
 
             ClearRequestStatus( cid );
             auto subscription = RequestNode( peerID, address, cid );
@@ -475,7 +730,11 @@ namespace sgns::crdt
         }
 
         logger_->error( "No usable route candidates left for CID {}", cid.toString().value() );
-        return outcome::failure( Error::ROUTE_NOT_FOUND );
+        // D-03: peers exhausted without the block - surface the terminal
+        // error with cold precedence applied (a recorded transport-shaped
+        // cold classification outranks the not-found-shaped peer result).
+        return outcome::failure(
+            ApplyColdPrecedence( Error::ROUTE_NOT_FOUND, cold_classified, cold_classification ) );
     }
 
     outcome::result<void> GraphsyncDAGSyncer::removeNode( const CID &cid )
@@ -555,7 +814,38 @@ namespace sgns::crdt
         auto getNodeResult       = GetNodeFromMerkleDAG( cid );
         auto getCachedNodeResult = GrabCIDBlock( cid );
 
-        return getNodeResult.has_value() || getCachedNodeResult.has_value();
+        if ( getNodeResult.has_value() || getCachedNodeResult.has_value() )
+        {
+            return true;
+        }
+
+        // D-09 (v1.1 Phase 9): third check, cold-dir presence - gated on
+        // the hook being non-null (disabled builds keep today's two-term
+        // answer, the Phase-7 byte-identical bar). LOCAL TIER ONLY (D-08):
+        // HasLocalCold is a LocalBlockStore::Has point lookup that NEVER
+        // performs S3 or network I/O - the pubsub-receive-path callers
+        // (pubsub_broadcaster_ext.cpp:632; crdt_datastore.cpp:706/:1881)
+        // must stay freeze-proof; its bool contract never blocks/throws.
+        if ( cold_read_hook_ != nullptr && cold_read_hook_->HasLocalCold( cid ) )
+        {
+            return true;
+        }
+
+        // D-11 (v1.1 Phase 11): FOURTH check, the disposed-marker point
+        // lookup - gated exactly like the cold-dir term. A marker hit
+        // means the block was evicted locally and its re-delivery is
+        // already integrated: answer TRUE so the pubsub re-delivery dedup
+        // (the three call sites above) drops it with zero new call-site
+        // audits. D-12 split: this term is DEDUP ONLY - direct reads
+        // (GetNodeWithoutRequest, the responder cold-serve chain) never
+        // consult the marker as absence and resolve disposed CIDs through
+        // the Phase-9 cold chain.
+        if ( cold_read_hook_ != nullptr && cold_read_hook_->HasDisposed( cid ) )
+        {
+            return true;
+        }
+
+        return false;
     }
 
     outcome::result<bool> GraphsyncDAGSyncer::HasStoredBlock( const CID &cid ) const
@@ -579,7 +869,162 @@ namespace sgns::crdt
             return getNodeResult;
         }
 
-        return GrabCIDBlock( cid );
+        auto grabResult = GrabCIDBlock( cid );
+
+        if ( grabResult.has_value() )
+        {
+            return grabResult;
+        }
+
+        // READ-01 (v1.1 Phase 9): both hot helpers missed - resolve
+        // through the cold chain (LocalBlockStore -> S3BlockStore), OUTSIDE
+        // dagMutex_ by construction. A null hook (cold storage disabled)
+        // passes the original hot-miss error through unchanged - the
+        // Phase-7 byte-identical bar.
+        return FetchNodeFromColdStorage( cid, grabResult );
+    }
+
+    outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GraphsyncDAGSyncer::FetchNodeFromColdStorage(
+        const CID                                                               &cid,
+        const outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> &hot_miss_result,
+        bool                                                                   *out_cold_classified,
+        ColdReadStatus                                                         *out_cold_status ) const
+    {
+        if ( cold_read_hook_ == nullptr )
+        {
+            // Disabled bar (Phase-7): no hook -> the hot path's own error
+            // surfaces unchanged; no cold I/O ever runs.
+            return hot_miss_result;
+        }
+
+        // SERVE-01/02 (v1.2 Phase 15): THE evidence consult - ONE lookup at
+        // the top of the hooked path, BEFORE the cold Get, so it covers both
+        // the bytes-present and the bytes-miss+evidence cases (Pitfall 1)
+        // and skips cold I/O entirely for pruned CIDs. Pruned is TERMINAL:
+        // no cold Get, no Rehydrate - erased bytes are never resurrected.
+        // Malformed fails closed (Pitfall 7). NoEvidence falls into the
+        // existing serve body VERBATIM (SC2 - evict = DETACH).
+        switch ( cold_read_hook_->LookupPruneEvidence( cid ) )
+        {
+            case PruneEvidenceClass::Pruned:
+                logger_->debug( "cold read: CID {} refused - node-local prune evidence outranks bytes",
+                                cid.toString().value() );
+                return outcome::failure( Error::HISTORY_PRUNED_LOCALLY );
+            case PruneEvidenceClass::Malformed:
+                logger_->error( "cold read: CID {} prune evidence is corrupt - failing closed",
+                                cid.toString().value() );
+                return outcome::failure( Error::PRUNE_EVIDENCE_CORRUPT );
+            case PruneEvidenceClass::NoEvidence:
+                break; // SC2: the existing v1.1 serve path, unchanged
+        }
+
+        if ( ColdServeInterruptRequested( kInterruptAfterEvidenceConsult ) )
+        {
+            // Observation seam (v1.2 Phase 19, X1): fires after the top
+            // consult admitted this CID (NoEvidence), BEFORE the cold
+            // Get - the consult-to-Get gap an erase-commit race probes.
+            // true = abort (the seam contract): no cold I/O, the hot-miss
+            // result passes through unchanged.
+            return hot_miss_result;
+        }
+
+        // X1 re-check (v1.2 Phase 19, red-first find fix-forward): the
+        // top consult and the cold Get are not one atomic step - erase
+        // evidence can commit inside the gap (observed RED by the X1
+        // seam leg on the single-consult line). ONE re-consult before
+        // the Get honors a mid-gap verdict with the SAME terminal
+        // semantics as the top consult - the mirror of TxPruner's
+        // guard-5 in-compose re-check (Phase 16 D-03: repair the half,
+        // keep the design). Pruned stays TERMINAL: no cold I/O, no
+        // Rehydrate, no peer fall-through (SERVE-04).
+        switch ( cold_read_hook_->LookupPruneEvidence( cid ) )
+        {
+            case PruneEvidenceClass::Pruned:
+                logger_->debug( "cold read: CID {} refused - evidence landed between consult and cold Get",
+                                cid.toString().value() );
+                return outcome::failure( Error::HISTORY_PRUNED_LOCALLY );
+            case PruneEvidenceClass::Malformed:
+                logger_->error( "cold read: CID {} prune evidence corrupt at the pre-Get re-check - failing closed",
+                                cid.toString().value() );
+                return outcome::failure( Error::PRUNE_EVIDENCE_CORRUPT );
+            case PruneEvidenceClass::NoEvidence:
+                break;
+        }
+
+        common::Buffer   bytes;
+        const ColdReadStatus status = cold_read_hook_->Get( cid, bytes );
+        if ( !bytes.empty() )
+        {
+            if ( ColdServeInterruptRequested( kInterruptBeforeRehydrate ) )
+            {
+                // Observation seam (v1.2 Phase 19, X2): fires after the
+                // cold Get returned bytes, BEFORE Rehydrate - the
+                // Get-to-Rehydrate gap. true = abort (the seam contract):
+                // the fetched bytes are discarded, never rehydrated, the
+                // hot-miss result passes through unchanged.
+                return hot_miss_result;
+            }
+
+            // X2 re-check (v1.2 Phase 19, red-first find fix-forward):
+            // evidence can also commit WHILE the cold Get was in flight
+            // (the in-flight window the X2 seam leg drives). ONE
+            // re-consult before Rehydrate so an evidenced CID is never
+            // rehydrated - the fetched bytes are discarded, the refusal
+            // is terminal (SERVE-04; never a peer fall-through).
+            switch ( cold_read_hook_->LookupPruneEvidence( cid ) )
+            {
+                case PruneEvidenceClass::Pruned:
+                    logger_->debug( "cold read: CID {} fetched cold but evidence landed mid-Get - discarding bytes, refusing",
+                                    cid.toString().value() );
+                    return outcome::failure( Error::HISTORY_PRUNED_LOCALLY );
+                case PruneEvidenceClass::Malformed:
+                    logger_->error( "cold read: CID {} prune evidence corrupt at the pre-Rehydrate re-check - failing closed",
+                                    cid.toString().value() );
+                    return outcome::failure( Error::PRUNE_EVIDENCE_CORRUPT );
+                case PruneEvidenceClass::NoEvidence:
+                    break;
+            }
+
+            // D-04: re-cache through the dedicated rehydrate path BEFORE
+            // returning (bytes only - SC4; the decorator set() journals +
+            // writes hot, local disk only).
+            cold_read_hook_->Rehydrate( cid, bytes );
+
+            // The node is ALWAYS produced by the existing hot path - no
+            // custom bytes-to-node deserialization (09-RESEARCH §4.2).
+            auto node = GetNodeFromMerkleDAG( cid );
+            if ( node.has_value() )
+            {
+                // LRU insert per the GrabCIDBlock pattern so the read does
+                // not pay a second hot lookup (AddCIDBlock shape).
+                (void)lru_cid_cache_.add( cid, node.value() );
+                logger_->debug( "cold read: rehydrated CID {} through the cold chain",
+                                cid.toString().value() );
+                return node;
+            }
+            // Rehydrate wrote but the hot re-read failed: the re-read error
+            // is the honest failure - surface it, not the (stale) success
+            // classification.
+            logger_->warn( "cold read: CID {} fetched cold but hot re-read failed",
+                           cid.toString().value() );
+            return node;
+        }
+
+        // D-03: record the non-NotFound aggregate for the caller's
+        // cold-precedence rule (a cold NotFound is definitive absence at
+        // both tiers - it never overrides the peer leg's own result).
+        if ( out_cold_classified != nullptr && out_cold_status != nullptr
+             && status.cls != ColdReadStatus::Class::NotFound )
+        {
+            *out_cold_classified = true;
+            *out_cold_status     = status;
+        }
+
+        logger_->debug( "cold read: chain miss for CID {} (class={}, fromRemoteTier={})",
+                        cid.toString().value(),
+                        static_cast<int>( status.cls ),
+                        status.fromRemoteTier );
+        return outcome::failure( MapColdReadStatus( status ) );
     }
 
     outcome::result<void> GraphsyncDAGSyncer::StartSync()
@@ -606,7 +1051,14 @@ namespace sgns::crdt
         // libp2p host's io_context, and GraphsyncDAGSyncer::getNode fetches a block it does not
         // have from the network, polling for up to two minutes. That pins the host's only
         // thread and freezes the whole node. Responders serve what they already hold.
-        graphsync_->start( dagService_, blockCallback );
+        // READ-02 (v1.1 Phase 9): the responder receives the ColdServeDagService
+        // wrapper around dagService_ - hot reads delegate, cold misses
+        // try-enqueue ONE coalesced background re-warm (never a wait,
+        // never a lock across I/O) and answer don't-have immediately
+        // (D-05). With a null hook the wrapper is pure delegation -
+        // byte-identical to handing over dagService_ directly (D-06).
+        cold_serve_wrapper_ = std::make_shared<ColdServeDagService>( dagService_, cold_read_hook_.get() );
+        graphsync_->start( cold_serve_wrapper_, blockCallback );
 
         if ( host_ == nullptr )
         {

@@ -378,14 +378,19 @@ namespace sgns
         }
         node_logger_->debug( "Account Address {}", account_->GetAddress() );
 
+        // CRDT config loads BEFORE the io thread pool spawns: LoadCrdtConfig
+        // throws std::runtime_error on a malformed blockstore section
+        // (INTG-02 loud-failure contract), and a throw after the pool exists
+        // would unwind over joinable io_threads_ and std::terminate before
+        // the named-field message could surface (07-REVIEW CR-01).
+        LoadCrdtConfig();
+
         // Initializes the thread pool for IO context
         io_threads_.reserve( io_thread_count_ );
         for ( unsigned i = 0; i < io_thread_count_; ++i )
         {
             io_threads_.emplace_back( [ctx = io_] { ctx->run(); } );
         }
-
-        LoadCrdtConfig();
     }
 
     void GeniusNode::LoadSgnsConfig()
@@ -621,7 +626,8 @@ namespace sgns
 
     void GeniusNode::LoadCrdtConfig()
     {
-        crdt_backup_config_ = crdt::GlobalDB::BackupOptions{ true, 15, 12, true };
+        crdt_backup_config_    = crdt::GlobalDB::BackupOptions{ true, 15, 12, true };
+        cold_storage_config_   = crdt::GlobalDB::ColdStorageOptions{};
 
         const std::string config_path = write_base_path_ + "crdt_config.json";
         std::ifstream     config_file( config_path );
@@ -633,9 +639,10 @@ namespace sgns
 
         std::stringstream buffer;
         buffer << config_file.rdbuf();
+        const std::string config_text = buffer.str();
 
         rapidjson::Document config_json;
-        config_json.Parse( buffer.str().c_str() );
+        config_json.Parse( config_text.c_str() );
         if ( config_json.HasParseError() || !config_json.IsObject() )
         {
             node_logger_->warn( "Invalid crdt_config.json at {}, using defaults", config_path );
@@ -676,6 +683,48 @@ namespace sgns
             crdt_backup_config_.interval_minutes,
             crdt_backup_config_.keep_count,
             crdt_backup_config_.auto_restore_on_repair_failure );
+
+        // Strict tri-state "blockstore" parse (INTG-02, v1.1 Phase 7). The
+        // file-level early returns above stay lenient (D-06); everything
+        // detectable INSIDE an inspectable section fails loudly below,
+        // before InitDatabase runs (the ctor's existing throw path).
+        auto cold_storage_result = crdt::GlobalDB::ParseColdStorageConfig( config_text );
+        if ( cold_storage_result.has_error() )
+        {
+            throw std::runtime_error( cold_storage_result.error() );
+        }
+        cold_storage_config_ = cold_storage_result.value();
+        // Pitfall 9: nothing new is logged when disabled - one info line
+        // ONLY when enabled, and it carries LogSummary() (endpoint/bucket/
+        // prefix/path_style/tls; credentials are never formatted).
+        if ( cold_storage_config_.enabled )
+        {
+            node_logger_->info( "crdt_config.json: cold storage blockstore enabled: {}",
+                                cold_storage_config_.LogSummary() );
+            // [A4, v1.2 Phase 18 — tiered-light posture line] The
+            // ARCHITECTURE §2 WARN/INFO surface: a Light node with cold
+            // storage enabled runs the tiered-light posture (cold chain
+            // serves; local pruning may erase node-locally). INFO - posture
+            // visibility, not a fault. Policy record:
+            // notes/18-collectibility-policy-downgrade-interlock.md
+            if ( node_type_ == NodeType::Light )
+            {
+                node_logger_->info(
+                    "cold storage enabled on Light node - tiered-light posture: cold chain serves, "
+                    "local pruning may erase node-locally (policy: "
+                    "notes/18-collectibility-policy-downgrade-interlock.md)" );
+            }
+        }
+        // GC-01 (v1.1 Phase 11) retention-inert WARN: a retention section
+        // while gate (e) leaves cold storage disabled is NEVER a silent
+        // disable - one line, the same one-line posture as the enabled
+        // log. Nothing new is logged when retention is absent.
+        if ( cold_storage_config_.retention_configured && !cold_storage_config_.enabled )
+        {
+            node_logger_->warn(
+                "crdt_config.json: blockstore.retention configured but cold storage is disabled - "
+                "retention GC is inert" );
+        }
     }
 
     void GeniusNode::LoadLogConfig()
@@ -748,6 +797,18 @@ namespace sgns
             return;
         }
         std::lock_guard<std::recursive_mutex> lifecycle_lock( lifecycle_mutex_ );
+        // Shutdown double-check: the gate above raced -- a body that passed it
+        // before shutdown_started_ was set must not build services the
+        // destructor may already have passed (tag-build run 41936126485: the
+        // detached migration thread ran InitDatabase() after ~GeniusNode had
+        // already read a null tx_globaldb_, leaking the GlobalDB and its CRDT
+        // rebroadcast worker; the worker outlived main and segfaulted at
+        // exit-time static destruction inside libp2p::log::createLogger).
+        if ( shutdown_started_.load() )
+        {
+            node_logger_->debug( "Ignoring transition to {}, shutdown in progress", next_state );
+            return;
+        }
         if ( transition_in_progress_.has_value() && transition_in_progress_.value() == next_state )
         {
             node_logger_->debug( "Suppressing re-entrant transition to state {}",
@@ -2371,7 +2432,8 @@ namespace sgns
                                                       scheduler_,
                                                       generator_,
                                                       nullptr,
-                                                      crdt_backup_config_ );
+                                                      crdt_backup_config_,
+                                                      cold_storage_config_ );
             if ( global_db_ret.has_error() )
             {
                 node_logger_->error( "Error creating GlobalDB: {}", global_db_ret.error().message() );
@@ -2743,6 +2805,20 @@ namespace sgns
 
         node_logger_->info( "GeniusNode shutdown start" );
 
+        // Drain barrier: an in-flight StateTransition body (e.g. the detached
+        // migration thread's INITIALIZING_DATABASE -> InitDatabase) may have
+        // passed the shutdown gate before shutdown_started_ was set. Acquiring
+        // lifecycle_mutex_ here waits for that body to finish so every member
+        // read below -- tx_globaldb_ in particular -- observes final state, and
+        // the tx_globaldb_->ShutdownNow() below stops/joins the CRDT rebroadcast
+        // worker instead of leaking it to process exit (run 41936126485 exit-time
+        // SegFault). Pairs with the post-lock shutdown re-check in
+        // StateTransition: after this barrier no body is running and none can
+        // start. Recursive mutex: safe if teardown is ever reached from a body
+        // thread. Sits BEFORE io teardown so a blocked body can still complete;
+        // bounded by one state body. Walk-timer and trust-sync cancellation
+        // also happen under this barrier (composed from
+        // fix/trust-genesis-bootstrap).
         {
             std::lock_guard<std::recursive_mutex> lifecycle_lock( lifecycle_mutex_ );
             if ( bootstrap_walk_timer_ )
@@ -5130,6 +5206,44 @@ namespace sgns
 
     void GeniusNode::StartPruneTimerIfConfigured()
     {
+        // [D-05/D-06/D-07, v1.2 Phase 18 — downgrade interlock] The
+        // persisted role fingerprint: read-compare-rewrite BEFORE anything
+        // else in this wiring — deliberately ABOVE the pruning-enabled
+        // early return, because an archive-era node typically runs with
+        // pruning DISABLED and a posture write gated on pruning-enabled
+        // would leave every later archive/full -> light downgrade blind
+        // (the prior record must exist before the role can change). The
+        // verdict is computed ONCE per process and the disarm LATCHES:
+        // StateTransition reaches this wiring once per account generation,
+        // and a later generation re-checking against the record the first
+        // check just rewrote would read NoDowngrade and ARM — laundering a
+        // detected downgrade within one process lifetime. Consent requires
+        // a RESTART by design (the WARN's own contract: "and restart to arm
+        // pruning"). Full record:
+        // notes/18-collectibility-policy-downgrade-interlock.md
+        if ( !role_fingerprint_checked_ && tx_globaldb_ )
+        {
+            role_fingerprint_checked_ = true;
+            auto checked = RoleFingerprint::CheckAndRewrite( *tx_globaldb_,
+                                                             pruning_config_,
+                                                             node_type_,
+                                                             cold_storage_config_.enabled );
+            if ( checked.has_error() )
+            {
+                // An errored helper result resolves to the SAFE arm —
+                // never arm-on-error (Pitfall 3).
+                role_fingerprint_unreadable_disarm_ = true;
+            }
+            else if ( checked.value() == RoleFingerprint::Verdict::DowngradeUnacknowledged )
+            {
+                role_fingerprint_downgrade_disarm_ = true;
+            }
+            else if ( checked.value() == RoleFingerprint::Verdict::UnreadableDisarm )
+            {
+                role_fingerprint_unreadable_disarm_ = true;
+            }
+        }
+
         // SC-5 default-off consent gate: an absent/disabled pruning config must
         // reach nothing below this line — no timer, no evaluator, no log cycle.
         if ( !pruning_config_.enabled )
@@ -5144,6 +5258,39 @@ namespace sgns
             node_logger_->warn( "Pruning enabled but node_type={} is not Light — pruning is light-only; "
                                 "prune cycle not started",
                                 node_type_ );
+            return;
+        }
+        // [D-05/D-06, v1.2 Phase 18 — the disarm gate] D-06 fire behavior:
+        // on an unacknowledged detected downgrade the node STARTS NORMALLY
+        // — everything above this gate (serving, cold chain, sync) is
+        // already live — and the pruner stays DISARMED behind one loud
+        // WARN naming the ack key and the operator checklist path.
+        // Fail-toward-under-erase: a misconfigured node degrades to
+        // "keeps everything", never to "stops working" or "erases
+        // unacknowledged". One-shot at startup (the WARN carries the full
+        // instruction; the latch returns silently on later generations).
+        if ( role_fingerprint_downgrade_disarm_ )
+        {
+            if ( !role_fingerprint_warned_ )
+            {
+                role_fingerprint_warned_ = true;
+                node_logger_->warn(
+                    "ROLE DOWNGRADE DETECTED (archive/full -> light+pruning) - pruning DISARMED. "
+                    "Set \"downgrade_acknowledged\": true in sgns_config.json's pruning object after "
+                    "completing the operator checklist (see "
+                    "notes/18-collectibility-policy-downgrade-interlock.md) and restart to arm pruning." );
+            }
+            return;
+        }
+        if ( role_fingerprint_unreadable_disarm_ )
+        {
+            if ( !role_fingerprint_warned_ )
+            {
+                role_fingerprint_warned_ = true;
+                node_logger_->warn(
+                    "role fingerprint unreadable - pruning DISARMED (fail-toward-under-erase); "
+                    "repair or acknowledge per notes/18-collectibility-policy-downgrade-interlock.md" );
+            }
             return;
         }
         // 18-04 real-cycle arm (the former dry_run=false WARN-return): the

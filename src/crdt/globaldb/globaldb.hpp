@@ -4,6 +4,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
@@ -25,6 +26,22 @@
 
 namespace sgns::crdt
 {
+    // Gated drainer service (v1.1 Phase 8); defined in ColdStorageManager.hpp,
+    // reachable through the ColdStorageStack bridges only.
+    class ColdStorageManager;
+
+    // Gated cold-read chain service (v1.1 Phase 9); defined in
+    // ColdReadService.hpp, reachable through the ColdStorageStack
+    // bundle only. The DAGSyncer holds it through the UNGATED
+    // ColdReadFallback interface (crdt/cold_read_fallback.hpp).
+    class ColdReadService;
+
+    // D-08 status triple for the cold-storage drainer; defined in
+    // ColdStorageStack.hpp (always compiled, zero library types).
+    enum class ColdStorageWatermark;
+    struct ColdStorageStatus;
+    enum class ColdUploadState;
+
     class GraphsyncDAGSyncer;
 
     class GlobalDB
@@ -37,6 +54,210 @@ namespace sgns::crdt
             uint32_t keep_count{ 12 };
             bool     auto_restore_on_repair_failure{ true };
         };
+
+        /**
+         * @brief      Construction-time configuration for the cold-storage
+         *             (sgns-blockstore) integration, v1.1 Phase 7 (INTG-02).
+         *
+         * Parsed strictly from the nested "blockstore" object of
+         * crdt_config.json (D-01/D-02): endpoint / bucket / access_key /
+         * secret_key are the required set; prefix / path_style / tls are
+         * optional. Credentials may resolve from the
+         * SGNS_BLOCKSTORE_S3_ACCESS_KEY / SGNS_BLOCKSTORE_S3_SECRET_KEY env
+         * vars (value override only - env never activates, D-07/D-08).
+         *
+         * @note accessKey/secretKey are NEVER-LOGGED credentials: no log
+         *       line, error string, or exception message may format their
+         *       values (redaction by omission; see LogSummary).
+         */
+        struct ColdStorageOptions
+        {
+            bool        enabled{ false };
+            std::string endpoint;
+            std::string bucket;
+            std::string accessKey; ///< credential - never logged
+            std::string secretKey; ///< credential - never logged
+            std::string prefix;
+            bool        pathStyle{ true };
+            bool        tls{ false };
+            /// Optional s3d admin listener URL - connection topology, NOT a
+            /// secret and NOT a cadence knob; empty = documented s3d default
+            /// "http://127.0.0.1:8001" (D-06, v1.1 Phase 10).
+            std::string admin_endpoint;
+            /// Admin listener credential - never logged, never at rest in
+            /// config (env-only resolution via SGNS_BLOCKSTORE_S3_ADMIN_PASSWORD;
+            /// T-10-01).
+            std::string adminPassword;
+
+            /**
+             * @brief      Backpressure knobs for the cold-storage drainer
+             *             (D-05/D-06/D-07, v1.1 Phase 8).
+             *
+             * Exactly four knobs live under the nested
+             * "blockstore.backpressure" sub-object; 0 means the built-in
+             * default (normalized post-parse): drain_interval_ms 5000,
+             * backoff_cap_ms 60000, warn_pending 10000, critical_pending
+             * 100000. The watermark alarm is ALWAYS active with no opt-in
+             * (D-07); backpressure knobs are file-only (no env surface).
+             * warn_pending must stay below critical_pending
+             * (validated post-normalization).
+             */
+            struct BackpressureOptions
+            {
+                uint32_t drain_interval_ms{ 0 };  ///< poll cadence floor; 0 = default 5000
+                uint32_t warn_pending{ 0 };       ///< warn watermark (pending-upload records); 0 = default 10000
+                uint32_t critical_pending{ 0 };   ///< critical watermark; 0 = default 100000
+                uint32_t backoff_cap_ms{ 0 };     ///< exponential-backoff cap; 0 = default 60000
+            };
+            BackpressureOptions backpressure;
+
+            /**
+             * @brief      Flush-cadence knobs for the flush-gated
+             *             durability advancement (D-11/D-06, v1.1
+             *             Phase 10).
+             *
+             * Exactly two knobs live under the nested
+             * "blockstore.durability" sub-object; 0 means the built-in
+             * default (normalized post-parse): flush_min_interval_ms
+             * 30000, flush_max_interval_ms 300000. flush_min_interval_ms
+             * must stay <= flush_max_interval_ms (validated
+             * post-normalization on both EFFECTIVE values). A
+             * durability-only section never activates cold storage
+             * (Phase-7 (e) inheritance); the knobs are file-only (no env
+             * surface), and no knob can lower the eviction durability
+             * gate (compile-time UploadedDurable, D-10).
+             */
+            struct DurabilityOptions
+            {
+                uint32_t flush_min_interval_ms{ 0 }; ///< flush floor; 0 = default 30000
+                uint32_t flush_max_interval_ms{ 0 }; ///< flush backstop; 0 = default 300000
+            };
+            DurabilityOptions durability;
+
+            /**
+             * @brief      Retention-GC knobs (GC-01/D-02..D-04/D-07/D-13,
+             *             v1.1 Phase 11).
+             *
+             * Exactly four knobs live under the nested
+             * "blockstore.retention" sub-object. retention_age_ms is
+             * REQUIRED (present-but-absent or 0 => loud parse failure -
+             * D-04: age 0 is impossible to configure meaningfully and a
+             * 0-threshold would arm immediate eviction); dry_run parses
+             * here and only suppresses deletes from 11-02 onward. The two
+             * cadence knobs follow the 0-equals-default discipline
+             * (gc_interval_ms 600000, grace_ms 60000 - normalized
+             * post-parse; the defer-to-next-tick grace makes any grace
+             * value valid, so NO cross-field rule). A retention-only
+             * section never activates cold storage (Phase-7 (e)
+             * inheritance) - retention_configured && !enabled is the
+             * one-WARN inert posture, never a silent disable. The knobs
+             * are file-only (no env surface).
+             */
+            struct RetentionOptions
+            {
+                uint64_t retention_age_ms{ 0 }; ///< REQUIRED age threshold (no default)
+                bool     dry_run{ false };      ///< report candidates without deleting (11-02+)
+                uint32_t gc_interval_ms{ 0 };   ///< pass cadence; 0 = default 600000
+                uint32_t grace_ms{ 0 };         ///< evicting->delete grace; 0 = default 60000
+            };
+            RetentionOptions retention;
+            /// True when the parse saw a "blockstore.retention" sub-object
+            /// (drives the inert WARN and the LogSummary extension).
+            bool retention_configured{ false };
+
+            /**
+             * @brief      Sanitized one-line summary: endpoint, bucket,
+             *             prefix, path_style, tls, and the four backpressure
+             *             knobs ONLY - the credential members are never
+             *             referenced (redaction by omission, T-7-03).
+             * @return     log-safe summary string
+             */
+            std::string LogSummary() const;
+        };
+
+        /**
+         * @brief      Resolved cold-storage credential overrides from the
+         *             process environment (D-07/D-08, v1.1 Phase 7).
+         *
+         * Production resolution (DefaultColdStorageEnvLookup, globaldb.cpp)
+         * reads std::getenv for exactly SGNS_BLOCKSTORE_S3_ACCESS_KEY and
+         * SGNS_BLOCKSTORE_S3_SECRET_KEY; unset OR empty reads as empty (no
+         * override). Tests inject values directly without touching the
+         * process environment. Env overrides credential VALUES only - env
+         * alone can never activate cold storage (D-08).
+         */
+        struct ColdStorageEnvLookup
+        {
+            std::string access_key; ///< override for blockstore access_key; empty = none
+            std::string secret_key; ///< override for blockstore secret_key; empty = none
+            /// Admin listener password (SGNS_BLOCKSTORE_S3_ADMIN_PASSWORD;
+            /// unset or empty = none - flush then cannot authenticate and
+            /// alarms through the D-07 discipline). Env-only: no config key
+            /// ever carries it (D-06).
+            std::string admin_password;
+        };
+
+        /**
+         * @brief      Production env resolution for the two credential
+         *              variables (unset or empty => empty member).
+         * @return      resolved overrides
+         */
+        static ColdStorageEnvLookup DefaultColdStorageEnvLookup();
+
+        /// Parse outcome: ColdStorageOptions on success; on failure a
+        /// human-readable message naming the offending key or the missing
+        /// field(s) - never a field VALUE (T-7-03).
+        using ColdStorageParseResult = outcome::result<ColdStorageOptions, std::string>;
+
+        /**
+         * @brief      Default-constructed cold-storage options (the
+         *             disabled posture) for GlobalDB::New's trailing
+         *             parameter.
+         * @note       Out-of-line body by necessity: clang rejects a
+         *             default argument that constructs an NSDMI
+         *             aggregate inside the enclosing class definition
+         *             ("default member initializer needed within
+         *             definition of enclosing class" - the SC4 CI
+         *             failures, v1.1 Phase 12 plan 12-03); the thunk
+         *             defers the construction to a complete-class
+         *             context. MSVC accepts both shapes.
+         */
+        static ColdStorageOptions DefaultColdStorageOptions();
+
+        /**
+         * @brief      Parses the strict tri-state "blockstore" section of a
+         *              crdt_config.json document (INTG-02, D-01..D-08).
+         *
+         * Semantics (strict section inside a lenient-at-file-level loader):
+         *  - D-03: no section / empty object / optional-fields-only =>
+         *      disabled options (not an error)
+         *  - D-04: partial fill (a required field non-blank in the file
+         *      while another required field is blank AFTER env resolution)
+         *      => error naming the missing field(s)
+         *  - D-05: unknown key or wrong-typed known key => error naming
+         *      the key
+         *  - D-06: whole-file JSON parse failure => disabled options (the
+         *      caller's legacy lenient behavior, NOT an error)
+         *  - D-07/D-08: env overrides credential values only; a section
+         *      whose four required fields are all blank in the file stays
+         *      disabled regardless of environment
+         *
+         * @param[in]  crdt_config_text the whole config file contents
+         * @return     parsed options (check .has_error() / guard before
+         *              .value() - the result alias terminates on misuse)
+         */
+        static ColdStorageParseResult ParseColdStorageConfig( const std::string &crdt_config_text );
+
+        /**
+         * @brief      Injectable-env overload; identical semantics with an
+         *              explicit env resolution (tests inject without
+         *              touching the process environment).
+         * @param[in]  crdt_config_text the whole config file contents
+         * @param[in]  env_lookup pre-resolved credential overrides
+         * @return     parsed options or a naming error message
+         */
+        static ColdStorageParseResult ParseColdStorageConfig( const std::string         &crdt_config_text,
+                                                              const ColdStorageEnvLookup &env_lookup );
 
         using Buffer             = base::Buffer;
         using QueryResult        = CrdtDatastore::QueryResult;
@@ -54,6 +275,8 @@ namespace sgns::crdt
          * @param[in]   generator The request ID generator from graphsync
          * @param[in]   datastore datastore to be used. If not defined, created using databasePath
          * @param[in]   backup_options configuration for automatic backups of the CRDT data
+         * @param[in]   cold_storage_options configuration for the cold-storage (sgns-blockstore)
+         *              integration; default-constructed = disabled = today's behavior (v1.1 Phase 7)
          * @return      Instance of the GlobalDB initialized or Error
          */
         static outcome::result<std::shared_ptr<GlobalDB>> New(
@@ -65,7 +288,8 @@ namespace sgns::crdt
             std::shared_ptr<libp2p::basic::Scheduler>                             scheduler,
             std::shared_ptr<sgns::ipfs_lite::ipfs::graphsync::RequestIdGenerator> generator,
             std::shared_ptr<RocksDB>                                              datastore = nullptr,
-            BackupOptions backup_options = BackupOptions{ false, 15, 12, true } );
+            BackupOptions          backup_options      = BackupOptions{ false, 15, 12, true },
+            ColdStorageOptions     cold_storage_options = DefaultColdStorageOptions() );
 
         /**
          * @brief      Destructor or GlobalDB
@@ -92,7 +316,14 @@ namespace sgns::crdt
             PUBSUB_BROADCASTER_NOT_CREATED, ///< CRDT DataStore not created
             INVALID_PARAMETERS,             ///< Invalid parameters
             GLOBALDB_NOT_STARTED,           ///< Start wasn't called
+            COLD_STORAGE_INIT_FAILED,       ///< Cold storage stack failed to open (v1.1 Phase 8)
             POST_COMMIT_ERASE_ANOMALY,      ///< Erase already committed; post-commit seal re-check failed
+            /// Refused: cold evidence not Durable at erase-commit (v1.2
+            /// Phase 14, EraseEntry guard 5) — NOTHING erased; a
+            /// DEFERRAL, not a policy violation: TxPruner maps this to
+            /// PruneCycleStats::cold_deferred_groups and the group retries
+            /// next cycle (never into stats.errors).
+            COLD_NOT_DURABLE,
         };
 
         /**
@@ -257,27 +488,40 @@ namespace sgns::crdt
          *            domain owner; never concatenated here.
          * @param[in] cid CID whose raw block bytes are erased alongside the
          *            entries for @p key.
-         * @param[in] extra_entry OPTIONAL caller-built key+value buffer pair
-         *            staged into the SAME batch after the raw-map removal and
-         *            before the single commit (default: none -- existing
-         *            two-arg callers are unchanged). The buffers are OPAQUE:
-         *            GlobalDB stays generic and never inspects or builds key
-         *            shapes. The value-XOR-marker atomicity contract: when
-         *            the caller stages the prune marker here, one commit
-         *            establishes "value absent AND marker present" together
-         *            -- an interrupted batch leaves BOTH sides in their
-         *            pre-erase state, never either alone.
+         * @param[in] extra_entries OPTIONAL caller-built key+value buffer
+         *            pairs (a vector; default: none -- existing two-arg
+         *            callers are unchanged), staged into the SAME batch
+         *            after the raw-map removal and before the single
+         *            commit. The buffers are OPAQUE: GlobalDB stays
+         *            generic and never inspects or builds key shapes.
+         *            The value-XOR-markers atomicity contract (v1.2
+         *            Phase 15 D-01 widened the single pair to a vector so
+         *            one erase stages BOTH the /prune/tx/<hash> and
+         *            /prune/blk/<cid> markers): when the caller stages
+         *            prune markers here, one commit establishes "value
+         *            absent AND markers present" together -- an
+         *            interrupted batch leaves ALL sides in their
+         *            pre-erase state, never any alone.
          * @return outcome::success on success, or outcome::failure on a guard
          *         rejection, a staging error, or a commit error.
          *         Error::POST_COMMIT_ERASE_ANOMALY reports a COMMITTED erase:
          *         the batch landed, then the post-commit seal re-check
          *         failed. For that value the data IS erased -- callers must
          *         not treat it as "nothing was erased" (guard rejections,
-         *         Error::INVALID_PARAMETERS, erase nothing).
+         *         Error::INVALID_PARAMETERS, erase nothing). Guard 5
+         *         (v1.2 Phase 14, PRUNE-02): on a cold tier-bearing
+         *         GlobalDB (HasColdStorage()) the journal state is re-read
+         *         INSIDE this compose critical section -- after guard 4,
+         *         before any staging -- and any non-Durable state refuses
+         *         with Error::COLD_NOT_DURABLE: NOTHING erased, a
+         *         DEFERRAL (TxPruner counts cold_deferred_groups; the
+         *         group retries next cycle). Cold-off nodes take the guard
+         *         vacuously and behave byte-identically to pre-phase.
          */
-        outcome::result<void> EraseEntry( const std::string                              &key,
-                                          const CID                                      &cid,
-                                          const std::optional<std::pair<Buffer, Buffer>> &extra_entry = std::nullopt );
+        outcome::result<void> EraseEntry(
+            const std::string                                              &key,
+            const CID                                                      &cid,
+            const std::optional<std::vector<std::pair<Buffer, Buffer>>>    &extra_entries = std::nullopt );
 
         /**
          * @brief Test-only interruption seam for EraseEntry's compose window.
@@ -288,6 +532,45 @@ namespace sgns::crdt
          * @note No production caller may invoke this method.
          */
         static void SetEraseInterruptHookForTest( std::function<bool( int step )> hook );
+
+        /**
+         * @brief      Test-only OBSERVE-AND-CONTINUE seam for EraseEntry's
+         *             compose window (v1.2 Phase 16, COMP-01/D-06).
+         * @param      observer invoked exactly once per erase,
+         *             immediately before the single batch commit — after
+         *             every guard (including guard 3's LRU-residency
+         *             check) and after all staging; the erase proceeds
+         *             UNCONDITIONALLY after the call.
+         * @note       This is NOT an abort seam — the abort contract (a
+         *             @c true return aborts without committing) stays
+         *             exclusive to SetEraseInterruptHookForTest steps
+         *             1-3. Intended to force the COMP-01 window
+         *             deterministically (a mid-window LRU insert or a
+         *             barrier park inside the window). PRODUCTION CODE
+         *             MUST NEVER CALL this method. Pass nullptr to clear;
+         *             test fixtures must clear it in teardown.
+         */
+        static void SetEraseWindowObserverForTest( std::function<void()> observer );
+
+        /**
+         * @brief      Test-only per-CID cold-upload-state override — the
+         *             induced-regression injector (v1.2 Phase 14, D-07).
+         * @param      hook invoked FIRST by GetColdUploadState: when it
+         *             returns a value for the CID, that value is returned
+         *             (the state "read" changed — the exact seam the
+         *             admission gate and the in-compose durability guard
+         *             share); nullopt means no override for that CID.
+         *             Required because the real journal is monotone
+         *             in-process (research Q1) and the coldstore RocksDB
+         *             is locked by the live GlobalDB — a regression can
+         *             only be INJECTED at the read seam, never driven.
+         * @note       PRODUCTION CODE MUST NEVER CALL this method (the
+         *             SetColdStorageStackClientsForTesting discipline);
+         *             inert when unset, and test fixtures must clear it in
+         *             teardown. Pass nullptr to clear.
+         */
+        static void SetColdUploadStateHookForTest(
+            std::function<std::optional<ColdUploadState>( const CID & )> hook );
 
         std::shared_ptr<sgns::crdt::PubSubBroadcasterExt> GetBroadcaster();
         std::shared_ptr<CRDTWorkJournal>                  GetWorkJournal() const;
@@ -329,6 +612,96 @@ namespace sgns::crdt
          * @param pattern The pattern to unregister the deleted element callback for.
          */
         void UnregisterDeletedElementCallback( const std::string &pattern );
+
+        /**
+         * @brief      Read the cold-storage drainer status triple (D-08,
+         *             v1.1 Phase 8): pending-upload record count, watermark
+         *             state, drainer health - from drainer atomics, never a
+         *             journal scan. Rides the active-accessor pattern:
+         *             the default triple once shutdown has started.
+         * @return     live status, or defaults when disabled/shut down
+         */
+        ColdStorageStatus GetColdStorageStatus() const;
+
+        /**
+         * @brief      Per-CID cold-upload state through the ungated
+         *             bridge (D-09, v1.1 Phase 10): NoRecord / Pending /
+         *             Accepted / Durable. Rides the active-accessor
+         *             pattern: NoRecord once shutdown has started.
+         * @param[in]  cid the block whose journal record to read
+         * @return     the mapped state (never a library type)
+         */
+        ColdUploadState GetColdUploadState( const CID &cid ) const;
+
+        /**
+         * @brief      D-10 (v1.2 Phase 16, COMP-03) disposed-marker bridge
+         *             for TxPruner's NoRecord arm: routes
+         *             GlobalDB -> ColdStorageManager::IsDisposed ->
+         *             LocalBlockStore::IsDisposed (the library-owned
+         *             keyspace — one builder per namespace, no third
+         *             builder, Pitfall 5).
+         * @param[in]  cid the block whose disposed marker to read
+         * @return     true only when the library answers disposed with
+         *             evidence; false when the marker is absent, when the
+         *             tier is absent/shut down, and — freeze-safe — when
+         *             the consult itself errors (both arms defer, so the
+         *             under-prune direction holds even on consult failure).
+         */
+        bool IsColdDisposed( const CID &cid ) const;
+
+        /**
+         * @brief      TEST-ONLY forwarding to the retention-GC's
+         *             between-halves park point (v1.2 Phase 16, COMP-02
+         *             matrix legs — the manager is otherwise private to
+         *             the live stack). Null-safe no-op without a cold
+         *             tier; PRODUCTION CODE MUST NEVER CALL these.
+         */
+        void SetGcBetweenHalvesHookForTest( std::function<void()> hook );
+
+        /// TEST-ONLY forwarding to the retention-GC's pre-half-one park
+        /// point (the cancel-vs-commit knife edge). See above.
+        void SetGcPreHalfOneHookForTest( std::function<void()> hook );
+
+        /// TEST-ONLY forwarding to the retention-GC's pre-mark-process
+        /// park point (before the eligibility scan). See above.
+        void SetGcPreMarkProcessHookForTest( std::function<void()> hook );
+
+        /// TEST-ONLY forwarding to the retention-GC's MID-PASS park point
+        /// (v1.2 Phase 19, the dispatch-4 tart find): fires UNCONDITIONALLY
+        /// every pass - after the eligibility scan, before the heads
+        /// re-check and any marking - so parking legs cannot race
+        /// background quiescence the way the mark-dependent hooks can.
+        /// PRODUCTION CODE MUST NEVER CALL these.
+        void SetGcMidPassHookForTest( std::function<void()> hook );
+
+        /**
+         * @brief      Cold-tier presence signal (v1.2 Phase 14, PRUNE-01):
+         *             true iff this GlobalDB was constructed with a cold
+         *             storage tier (cold_manager_ != nullptr).
+         * @details    The vacuous-branch key for the TxPruner cold-durability
+         *             conjunct and the EraseEntry durability re-check: a
+         *             node with no cold tier admits erases exactly as
+         *             before (identical behavior, both cold counters zero),
+         *             while a cold-enabled node must show evidence-Durable
+         *             state before any destructive erase. Tier presence is
+         *             detected ONLY here — never inferred from a NoRecord
+         *             journal state (a cold-enabled node with a
+         *             not-yet-spilled CID also reads NoRecord) and never
+         *             from GetColdStorageStatus() defaults (Phase 14
+         *             research, Pitfall 7). Deliberately WITHOUT any
+         *             shutdown clause: during shutdown this accessor keeps
+         *             reporting the tier's PRESENCE so a gate read flows
+         *             into GetColdUploadState, which already returns
+         *             NoRecord once shutdown has started — and NoRecord
+         *             DEFERS (the safe under-prune direction). A shutdown
+         *             clause here would flip the cold conjunct into a
+         *             vacuous permit exactly when teardown is racing
+         *             (Pitfall 8). Returns false when cold storage is
+         *             disabled or the build is SGNS_COLD_STORAGE=OFF.
+         * @return     true when a cold tier is present; false when
+         *             disabled or compiled out.
+         */
+        bool HasColdStorage() const;
 
         /**
          * @brief Starts the GlobalDB instance.
@@ -462,6 +835,23 @@ namespace sgns::crdt
         bool                                              cid_receiving_started_;
         bool                                              head_broadcasting_started_;
         BackupOptions                                     backup_options_{};
+        ColdStorageOptions                                cold_storage_options_;
+        /// Journal-spill decorator handed to the DAG syncer when cold
+        /// storage is enabled (v1.1 Phase 8); null when disabled.
+        std::shared_ptr<ipfs_lite::ipfs::IpfsDatastore>   cold_data_store_;
+        /// Drainer-thread manager (v1.1 Phase 8); null until plan 08-02
+        /// and whenever cold storage is disabled. Declared AFTER the
+        /// datastore members' cluster so reverse-declaration destruction
+        /// favors us (Pitfall-5 ordering; shared_ptr ownership is
+        /// belt-and-suspenders).
+        std::shared_ptr<ColdStorageManager>               cold_manager_;
+        /// Cold-read chain service (v1.1 Phase 9); null whenever cold
+        /// storage is disabled. Declared AFTER cold_manager_ so reverse-
+        /// declaration destruction favors the same ordering rationale.
+        std::shared_ptr<ColdReadService>                  cold_read_service_;
+        /// The ONE mutex shared by the publisher (decorator set) and the
+        /// drainer thread over the LocalBlockStore (v1.1 Phase 8).
+        std::shared_ptr<std::mutex>                       cold_store_mutex_;
         std::string                                       backup_directory_;
         std::atomic_bool                                  stop_backup_thread_{ false };
         std::atomic_bool                                  shutdown_started_{ false };
@@ -481,6 +871,16 @@ namespace sgns::crdt
         /// SetEraseInterruptHookForTest. Inert (nullptr) in production.
         static std::function<bool( int step )> erase_interrupt_hook_for_test_;
 
+        /// Test-only EraseEntry window observer; see
+        /// SetEraseWindowObserverForTest. Inert (nullptr) in production —
+        /// PRODUCTION CODE MUST NEVER ARM IT.
+        static std::function<void()> erase_window_observer_for_test_;
+
+        /// Test-only per-CID cold-state override; see
+        /// SetColdUploadStateHookForTest. Inert (nullptr) in production —
+        /// PRODUCTION CODE MUST NEVER ARM IT.
+        static std::function<std::optional<ColdUploadState>( const CID & )> cold_upload_state_hook_for_test_;
+
         std::shared_ptr<CrdtDatastore> m_crdtDatastore;
         mutable std::mutex             lifecycle_mutex_; ///< Guards service pointers during shutdown.
 
@@ -498,8 +898,31 @@ namespace sgns::crdt
         /** @brief Stops the backup loop and waits for the thread to finish. */
         void StopBackupLoop();
 
+        /** @brief Starts the cold-storage drainer beside the backup loop
+         *         (D-10, v1.1 Phase 8); delegates to the stack bridge. */
+        void StartColdStorageManager();
+        /** @brief Stops the cold-storage drainer with bounded grace then
+         *         join (D-11, v1.1 Phase 8); delegates to the stack bridge. */
+        void StopColdStorageManager();
+
+        /** @brief Starts the re-warm worker (READ-02, v1.1 Phase 9);
+         *         delegates to the stack bridge (null-safe). */
+        void StartColdReadService();
+        /** @brief Stops the re-warm worker with bounded grace then join
+         *         (Phase-8 D-11 shape, v1.1 Phase 9); delegates to the
+         *         stack bridge (null-safe). */
+        void StopColdReadService();
+
         sgns::base::Logger m_logger = sgns::base::createLogger( "GlobalDB" );
     };
+
+    // Complete-class context (out-of-line): the NSDMI-dependent aggregate
+    // construction moved out of GlobalDB's definition - clang-compatible
+    // (SC4, v1.1 Phase 12 plan 12-03).
+    inline GlobalDB::ColdStorageOptions GlobalDB::DefaultColdStorageOptions()
+    {
+        return ColdStorageOptions{};
+    }
 }
 
 /**

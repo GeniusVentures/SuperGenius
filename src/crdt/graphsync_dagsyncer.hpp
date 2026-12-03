@@ -4,6 +4,10 @@
 #include <memory>
 #include <chrono>
 #include <atomic>
+#include <optional>
+#include <functional>
+#include <limits>
+#include <cstdint>
 
 #include <libp2p/host/host.hpp>
 #include <ipfs_lite/ipfs/merkledag/impl/merkledag_service_impl.hpp>
@@ -16,6 +20,17 @@
 
 namespace sgns::crdt
 {
+    // READ-01 (v1.1 Phase 9): cold-read hook types - defined in the
+    // ungated crdt/cold_read_fallback.hpp (which includes this header;
+    // forward declarations here keep the include cycle broken).
+    class ColdReadFallback;
+    struct ColdReadStatus;
+    // D-05 (v1.2 Phase 15): seam-side evidence classification - defined in
+    // the same ungated header; forward-declared with its fixed underlying
+    // type so the optional-shaped accessor below can name it without
+    // reopening the include cycle.
+    enum class PruneEvidenceClass : uint8_t;
+
     /**
    * @brief A DAGSyncer is an abstraction to an IPLD-based p2p storage layer.
    * A DAGSyncer is a DAGService with the ability to publish new ipld nodes
@@ -41,6 +56,32 @@ namespace sgns::crdt
         using PeerEntry    = std::pair<PeerId, std::vector<Multiaddress>>;
         using RouteMapType = std::map<CID, std::vector<PeerKey>>; // Maps CIDs to ordered peer registry keys
 
+        /**
+         * @brief      Per-CID peer-failover budget for the forced walk's
+         *             recovery fetches (RECOVER-04/D-06, v1.2 Phase 15).
+         *
+         * Derivation - the codebase's three independent 8-bounds converge:
+         * the failed-root retry ladder (MAX_FAILED_ROOT_RETRIES = 8,
+         * crdt_datastore.hpp), the bootstrap walk retry bound
+         * (bootstrap_walk_max_retries_ = 8, GeniusNode.hpp), and the
+         * observed refusal-failover attempts (<= 8 RefusalFailover,
+         * develop 19-07-SUMMARY); PrunedMesh's observed [1,4] shows
+         * healthy meshes need well under it. The count bound COMPOSES
+         * with, never fights, the time bounds: CID_FAILURE_SUPPRESSION
+         * (4 s) already prevents immediate re-consultation of a failed
+         * peer and kTotalFetchTimeout (20 s) stays the wall-clock
+         * backstop - count for fairness/DoS, time for liveness.
+         *
+         * Deliberately NOT a config knob (Phase 14 D-04 no-new-config-
+         * surface posture): Phase 17 SC2's ancestry-density probe
+         * validates/re-tunes this constant against real walk-recovery
+         * numbers (derive-now, refine-later - both halves of the recorded
+         * Phase 15 <-> 17 dependency stay honored). Today the forced walk
+         * is the sole bounded caller; every general 1-arg getNode caller
+         * keeps today's unbounded behavior.
+         */
+        static constexpr uint32_t kForcedWalkPeerFailoverPerCid{ 8 };
+
         enum class Error : uint8_t
         {
             CID_NOT_FOUND = 0,     ///< The requested CID wasn't found
@@ -50,6 +91,23 @@ namespace sgns::crdt
             DAGSYNCER_NOT_STARTED, ///< Start wasn't called, or StopSync was called
             GRAPHSYNC_IS_NULL,     ///< Graphsync member is nullptr
             HOST_IS_NULL,          ///< Graphsync member is nullptr
+            // READ-01/SC3 (v1.1 Phase 9): the honest cold-storage failure
+            // classes - appended AFTER HOST_IS_NULL (uint8_t-sequential;
+            // existing values are never reordered so serialized/compared
+            // values stay stable). Transport-shaped cold failures surface
+            // here, NEVER as CID_NOT_FOUND (D-03/SC1).
+            COLD_STORAGE_TEMPORARILY_UNAVAILABLE, ///< Cold tier transport/outage/timeout (D-03)
+            COLD_STORAGE_CORRUPT,                 ///< Cold-tier bytes failed CID verification (SC3)
+            COLD_STORAGE_UNAUTHORIZED,            ///< Cold-tier authentication/permission failure (SC3)
+            // SERVE-04/D-07 (v1.2 Phase 15): node-local prune-evidence
+            // refusals - appended AFTER COLD_STORAGE_UNAUTHORIZED
+            // (uint8_t-sequential; never reordered). BIP-159-NOPRUNE-style
+            // distinction from CID_NOT_FOUND: pruned-local is NEVER folded
+            // into the not-found class, so requesters fail over through the
+            // existing per-CID failure accounting instead of treating the
+            // miss as authoritative absence.
+            HISTORY_PRUNED_LOCALLY, ///< Node-local prune evidence refuses the serve (SERVE-04/D-07)
+            PRUNE_EVIDENCE_CORRUPT, ///< /prune/blk marker failed decode: fail-closed hard error (Pitfall 7)
         };
 
         struct BlacklistEntry
@@ -67,7 +125,13 @@ namespace sgns::crdt
 
         GraphsyncDAGSyncer( std::shared_ptr<IpfsDatastore> block_datastore,
                             std::shared_ptr<Graphsync>     graphsync,
-                            std::shared_ptr<libp2p::Host>  host );
+                            std::shared_ptr<libp2p::Host>  host,
+                            // READ-01 (v1.1 Phase 9): cold-read fallback
+                            // hook - null when cold storage is disabled,
+                            // which keeps the disabled build byte-identical
+                            // (Phase-7 bar). Injected at the single
+                            // construction site in globaldb.cpp.
+                            std::shared_ptr<class ColdReadFallback> cold_read_hook = nullptr );
 
         ~GraphsyncDAGSyncer() override
         {
@@ -100,6 +164,43 @@ namespace sgns::crdt
         outcome::result<void> addNode( std::shared_ptr<const ipfs_lite::ipld::IPLDNode> node ) override;
 
         outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> getNode( const CID &cid ) const override;
+
+        /**
+         * @brief       Bounded getNode overload (RECOVER-04/D-06, v1.2
+         *              Phase 15): identical resolution semantics to the
+         *              1-arg virtual (hot -> cold chain -> peers), with
+         *              the peer leg's distinct-peer fan-out capped at
+         *              @p peer_failover_budget attempted requests per CID.
+         * @param[in]   cid the content identifier
+         * @param[in]   peer_failover_budget maximum distinct peers a
+         *              request is ATTEMPTED against (past the blacklist
+         *              and suppression gates) before the route loop exits
+         *              into the existing terminal path
+         * @return      the resolved node, or the existing failure
+         *              taxonomy (no new error shape at this layer - the
+         *              forced walk maps exhaustion onto its distinct
+         *              walk-gap abort)
+         * @note        NOT an override - a sibling overload, so the
+         *              general 1-arg virtual keeps today's unbounded
+         *              behavior for every other caller (walk-passed
+         *              parameter only, D-06).
+         */
+        outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> getNode( const CID    &cid,
+                                                                            uint32_t      peer_failover_budget ) const;
+
+        /**
+         * @brief       Optional-shaped prune-evidence consult for the
+         *              forced walk (D-04/D-05, v1.2 Phase 15).
+         * @param[in]   cid the content identifier
+         * @return      the predicate's classification, or std::nullopt
+         *              when no cold-read hook is injected (cold storage
+         *              disabled) - the walk's surface-availability
+         *              signal: nullopt = preserve the legacy skip
+         * @note        Rides the SAME single predicate every classifying
+         *              serve surface derives from (SC3
+         *              source-consistency) - no independent lookup path.
+         */
+        std::optional<PruneEvidenceClass> LookupPruneEvidence( const CID &cid ) const;
 
         outcome::result<void> removeNode( const CID &cid ) override;
 
@@ -192,9 +293,64 @@ namespace sgns::crdt
          */
         static void SetBlacklistBackoffTimeoutForTest( uint64_t override_ms );
 
+        // [v1.2 Phase 19, X1/X2/X9] Test-only interrupt seam for the
+        // evidence-aware cold serve path (the TxPruner.hpp kInterrupt*
+        // family shape; the only genuinely new surface of the cross-
+        // feature fault-race matrix). All steps run on the FetchNodeFrom-
+        // ColdStorage / GetNodeWithRouteBudget serve path, OUTSIDE
+        // dagMutex_ by construction - a hook must never park inside a
+        // lock the publish path takes (the TimingS3Client Pitfall-7 rule).
+        /// Interrupt seam step: after the LookupPruneEvidence consult at
+        /// the top of FetchNodeFromColdStorage, BEFORE the cold Get (X1:
+        /// the consult-to-Get gap an erase-commit race probes).
+        static constexpr int kInterruptAfterEvidenceConsult = 1;
+        /// Interrupt seam step: after the cold Get returns bytes, BEFORE
+        /// Rehydrate (X2: the Get-to-Rehydrate gap).
+        static constexpr int kInterruptBeforeRehydrate = 2;
+        /// Interrupt seam step: after the cold fetch resolves in
+        /// GetNodeWithRouteBudget, BEFORE the SERVE-04 terminality check
+        /// (X9: the never-fall-through-to-peers point).
+        static constexpr int kInterruptAfterColdFetch = 3;
+
+        /**
+         * @brief       Test-only interruption seam for the cold serve path.
+         * @param[in]   hook invoked at the seam steps above -
+         *              kInterruptAfterEvidenceConsult (after the top
+         *              consult, before the cold Get),
+         *              kInterruptBeforeRehydrate (after the cold Get
+         *              returns bytes, before Rehydrate), and
+         *              kInterruptAfterColdFetch (after the cold fetch
+         *              resolves, before the SERVE-04 terminality check
+         *              in GetNodeWithRouteBudget). A @c true return
+         *              ABORTS the serve at that point: step 1 returns the
+         *              hot-miss result unchanged (no cold I/O); step 2
+         *              discards the fetched bytes (never rehydrated) and
+         *              returns the hot-miss result; step 3 drops a
+         *              resolved node (CID_NOT_FOUND) or propagates the
+         *              fetch error without terminality classification.
+         * @note        No production caller may invoke this method. The
+         *              hook is nullptr in production (zero cost - one
+         *              null comparison per step). Fixture discipline: a
+         *              hook armed by a failing case must never leak -
+         *              clear it in the fixture destructor, and arm/clear
+         *              only while no serve is in flight (the storage is a
+         *              plain std::function, not synchronized - the
+         *              TxPruner.cpp SetCycleInterruptHookForTest posture).
+         */
+        static void SetColdServeInterruptForTest( std::function<bool( int step )> hook );
+
         void                  InitCIDBlock( const CID &cid ) override;
         bool                  IsCIDInCache( const CID &cid ) const override;
         outcome::result<void> DeleteCIDBlock( const CID &cid ) override;
+
+        // [v1.2 Phase 16, COMP-01] LRU insert/read pair, made public beside
+        // their IsCIDInCache/DeleteCIDBlock siblings: the SC1 window
+        // counter-test inserts through the BlockReceivedCallback inserter
+        // primitive (AddCIDBlock) and asserts the stale-serve signature
+        // through the LRU read (GrabCIDBlock) - the same surface the
+        // production received-block path uses.
+        bool AddCIDBlock( const CID &cid, const std::shared_ptr<ipfs_lite::ipld::IPLDNode> &block );
+        outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GrabCIDBlock( const CID &cid ) const;
 
         void Stop() override;
 
@@ -204,6 +360,18 @@ namespace sgns::crdt
         // retries against a sole route no-op: at 30s the first two retries (t+5s,
         // t+15s) deterministically skip the only route and burn their budget.
         static constexpr std::chrono::seconds CID_FAILURE_SUPPRESSION{ 4 };
+
+        /// D-06 (v1.2 Phase 15): the unbounded sentinel the general 1-arg
+        /// getNode virtual delegates through - the per-CID budget check can
+        /// never fire against it, keeping every non-walk caller's fetch
+        /// behavior byte-identical.
+        static constexpr uint32_t kUnboundedPeerFailoverBudget = std::numeric_limits<uint32_t>::max();
+
+        /// D-06 (v1.2 Phase 15): the getNode core both the 1-arg virtual and
+        /// the bounded sibling overload delegate into; @p peer_failover_budget
+        /// caps distinct peers ATTEMPTED per CID in the route loop.
+        outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GetNodeWithRouteBudget(
+            const CID &cid, uint32_t peer_failover_budget ) const;
 
         outcome::result<ipfs_lite::ipfs::graphsync::Subscription> RequestNode(
             const PeerId                              &peer,
@@ -220,8 +388,34 @@ namespace sgns::crdt
         PeerKey                    RegisterPeer( const PeerId &peer, std::vector<Multiaddress> address );
         outcome::result<PeerEntry> GetPeerById( PeerKey id ) const;
 
-        bool AddCIDBlock( const CID &cid, const std::shared_ptr<ipfs_lite::ipld::IPLDNode> &block );
-        outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GrabCIDBlock( const CID &cid ) const;
+        /**
+         * @brief      Cold-chain fetch leg (READ-01/D-01/D-02, v1.1
+         *             Phase 9): resolves a CID through LocalBlockStore
+         *             then S3BlockStore via the injected hook, rehydrates
+         *             on a hit (D-04), and maps the honest classification
+         *             onto the Error surface (SC3).
+         * @param[in]  cid the content identifier
+         * @param[in]  hot_miss_result the failed hot-path result to pass
+         *             through UNCHANGED when no hook is injected (the
+         *             Phase-7 byte-identical disabled bar)
+         * @param[out] out_cold_classified when non-null: set to true iff
+         *             the chain ran and ended in a NON-NotFound
+         *             classification (the D-03 precedence aggregate)
+         * @param[out] out_cold_status when non-null: receives the final
+         *             cold classification (valid when
+         *             *out_cold_classified)
+         * @return     the re-cached node on a cold hit, or the mapped
+         *             cold classification
+         * @note        Runs OUTSIDE dagMutex_ by construction (called only
+         *             after GetNodeFromMerkleDAG has returned failure and
+         *             released it) - the publish mutex never waits on
+         *             cold-tier I/O (Phase-8 discipline).
+         */
+        outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> FetchNodeFromColdStorage(
+            const CID                                                               &cid,
+            const outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> &hot_miss_result,
+            bool                                                                   *out_cold_classified = nullptr,
+            ColdReadStatus                                                         *out_cold_status     = nullptr ) const;
 
         outcome::result<void> BlackListPeer( const PeerId &peer ) const;
 
@@ -244,6 +438,16 @@ namespace sgns::crdt
 
         /// Test-only flat override (milliseconds) for getBackoffTimeout; 0 == production formula.
         static std::atomic<uint64_t> blacklist_backoff_override_ms_for_test_;
+
+        /// [v1.2 Phase 19] Test-only cold-serve interrupt hook (see
+        /// SetColdServeInterruptForTest); nullptr in production. Plain
+        /// storage, not synchronized - armed/cleared by test fixtures
+        /// while no serve is in flight.
+        static std::function<bool( int )> cold_serve_interrupt_hook_for_test_;
+
+        /// [v1.2 Phase 19] TEST-ONLY seam dispatcher (the TxPruner
+        /// InterruptRequested shape): false when no hook is armed.
+        bool ColdServeInterruptRequested( int step ) const;
 
         /// record successful connections
         void RecordSuccessfulConnection( const PeerId &peer ) const;
@@ -329,9 +533,93 @@ namespace sgns::crdt
 
         mutable LRUCIDCache lru_cid_cache_;
 
+        /// READ-01 (v1.1 Phase 9): cold-read fallback hook; null when
+        /// cold storage is disabled (byte-identical behavior).
+        std::shared_ptr<class ColdReadFallback> cold_read_hook_;
+
+        /// READ-02 (v1.1 Phase 9): the responder wrapper handed to
+        /// graphsync_->start in place of the raw dagService_ (delegate-or-
+        /// enqueue, never block - D-05). Declared AFTER cold_read_hook_ so
+        /// destruction order keeps the wrapper's non-owning hook pointer
+        /// valid for the wrapper's whole life.
+        std::shared_ptr<ipfs_lite::ipfs::merkledag::MerkleDagService> cold_serve_wrapper_;
+
         std::atomic<bool> is_stopped_{ false };
     };
 
+}
+
+namespace sgns::crdt
+{
+    /**
+     * @brief      Responder-side cold-serve wrapper (READ-02, v1.1
+     *             Phase 9): delegates every MerkleDagService call to the
+     *             inner service and, on a getNode miss with a live hook,
+     *             try-enqueues ONE coalesced background re-warm then
+     *             returns the failure IMMEDIATELY (D-05).
+     *
+     * The responder runs on the pubsub host's single-threaded
+     * io_context: this wrapper NEVER waits, sleeps, or holds a lock
+     * across I/O - a wait here is the documented whole-node-freeze
+     * hazard (SC2). A getNode failure maps to RS_NOT_FOUND at the
+     * graphsync layer - the honest immediate don't-have; the re-warm
+     * makes the block hot so the peer's retry ladder finds it locally
+     * (D-05). With a null hook the wrapper degenerates to pure
+     * delegation - byte-identical to the raw inner service (D-06,
+     * Phase-7 disabled bar). Ungated by design: it holds only interface
+     * types plus the ungated ColdReadFallback pointer.
+     */
+    class ColdServeDagService final : public ipfs_lite::ipfs::merkledag::MerkleDagService
+    {
+    public:
+        /**
+         * @brief       Construct the wrapper around the inner service.
+         * @param[in]   inner the real dag service (non-null)
+         * @param[in]   hook the cold-read hook (non-owning; may be null -
+         *              null means pure delegation)
+         */
+        ColdServeDagService( std::shared_ptr<ipfs_lite::ipfs::merkledag::MerkleDagService> inner,
+                             ColdReadFallback                                                           *hook );
+
+        ~ColdServeDagService() override = default;
+
+        /** @brief Delegate; on miss with a live hook, try-enqueue a
+         *         coalesced re-warm (discarded-return try-op) and return
+         *         the inner failure UNCHANGED (D-05/SC2). */
+        IPFS::outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> getNode( const CID &cid ) const override;
+
+        /// @brief Pure delegation (select errors keep today's shape).
+        IPFS::outcome::result<size_t> select(
+            gsl::span<const uint8_t>                                                    root_cid,
+            gsl::span<const uint8_t>                                                    selector,
+            std::function<bool( std::shared_ptr<const ipfs_lite::ipld::IPLDNode> node )> handler ) const override;
+
+        /// @brief Pure delegation (add path untouched by cold-serve).
+        IPFS::outcome::result<void> addNode( std::shared_ptr<const ipfs_lite::ipld::IPLDNode> node ) override;
+
+        /// @brief Pure delegation (remove stays hot-only - eviction is
+        ///         not CRDT deletion).
+        IPFS::outcome::result<void> removeNode( const CID &cid ) override;
+
+        /// @brief Pure delegation (seal markers are hot-store keys).
+        IPFS::outcome::result<void> markResolved( const CID &cid ) override;
+
+        /// @brief Pure delegation.
+        IPFS::outcome::result<bool> isResolved( const CID &cid ) const override;
+
+        /// @brief Pure delegation.
+        IPFS::outcome::result<std::shared_ptr<ipfs_lite::ipfs::merkledag::Leaf>> fetchGraph(
+            const CID &cid ) const override;
+
+        /// @brief Pure delegation.
+        IPFS::outcome::result<std::shared_ptr<ipfs_lite::ipfs::merkledag::Leaf>> fetchGraphOnDepth(
+            const CID &cid,
+            uint64_t   depth ) const override;
+
+    private:
+        std::shared_ptr<ipfs_lite::ipfs::merkledag::MerkleDagService> inner_;
+        ColdReadFallback                                                           *hook_;
+    };
 }
 
 /**

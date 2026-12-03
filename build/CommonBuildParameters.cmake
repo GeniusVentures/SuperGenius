@@ -408,6 +408,74 @@ set(AsyncIOManager_INCLUDE_DIR "${_THIRDPARTY_BUILD_DIR}/AsyncIOManager/include"
 set(AsyncIOManager_DIR "${_THIRDPARTY_BUILD_DIR}/AsyncIOManager/lib/cmake/AsyncIOManager")
 find_package(AsyncIOManager CONFIG REQUIRED)
 
+# sgns-blockstore cold-storage consumption block (INTG-01, v1.1 Phase 7).
+# OFF by default: the json -> pugixml -> minio-cpp -> sgns-blockstore superbuild
+# chain must never become a prerequisite of default, mobile, or downstream
+# builds. Mobile legs stay OFF until their install trees are verified.
+option(SGNS_COLD_STORAGE "Link sgns-blockstore cold-storage tiers (desktop only)" OFF)
+if(IOS OR ANDROID)
+    set(SGNS_COLD_STORAGE OFF CACHE BOOL "Cold storage unsupported on mobile until install trees verified" FORCE)
+endif()
+if(SGNS_COLD_STORAGE)
+    # Deliberately OUTSIDE the libssh2 CMAKE_FIND_PACKAGE_PREFER_CONFIG window
+    # above: re-routing this chain's ZLIB resolution into ZLIBConfig.cmake
+    # corrupts the httplib config check (superbuild trap,
+    # thirdparty/build/CommonTargets.cmake:897-917).
+    # Order matters: miniocpp's consumer config re-runs miniocpp-deps.cmake in
+    # THIS context, so pugixml/nlohmann_json/httplib must resolve here too;
+    # httplib MUST be found EXPLICITLY first (Phase-3 spike finding - its QUIET
+    # sub-find inside miniocpp's config does not register the target for
+    # imported-target-reference verification).
+    # No find in this block carries a version argument - dual-RocksDB compat
+    # posture: one in-tree RocksDB shared with sgns-blockstore, never pinned,
+    # never a second archive.
+    # nlohmann_json installs to the GNUInstallDirs datadir (share/cmake, NOT
+    # lib/cmake); set self-contained here even though the json.hpp section
+    # below repeats the hint.
+    set(pugixml_DIR         "${_THIRDPARTY_BUILD_DIR}/pugixml/lib/cmake/pugixml")
+    set(nlohmann_json_DIR   "${_THIRDPARTY_BUILD_DIR}/json/share/cmake/nlohmann_json")
+    set(httplib_DIR         "${_THIRDPARTY_BUILD_DIR}/minio-cpp/lib/cmake/httplib")
+    set(miniocpp_DIR        "${_THIRDPARTY_BUILD_DIR}/minio-cpp/lib/cmake/miniocpp")
+    # ZLIB (TEST-02 SC4, v1.1 Phase 12 plan 12-03): miniocpp's consumer
+    # config re-runs find_dependency(ZLIB) in THIS context - on Windows
+    # there is no system zlib and module-mode FindZLIB cannot see the
+    # artifact layout (run 40822523779: "Could NOT find ZLIB (missing:
+    # ZLIB_LIBRARY)"). The sgns-blockstore cmaketemplate pattern (its
+    # dedicated CI is green against this same artifact): pin CMP0167 to
+    # module mode (NEVER config - re-routing into ZLIBConfig.cmake
+    # corrupts the httplib config check, the superbuild trap above),
+    # point ZLIB_ROOT at the artifact, and import the artifact's ZLIB
+    # targets file directly (protobuf/miniocpp link interfaces reference
+    # ZLIB::ZLIBSTATIC). Must precede find_package(httplib)/miniocpp.
+    if(POLICY CMP0167)
+        cmake_policy(SET CMP0167 OLD)
+    endif()
+    set(ZLIB_DIR "${_THIRDPARTY_BUILD_DIR}/zlib/lib/cmake/zlib")
+    set(ZLIB_ROOT "${_THIRDPARTY_BUILD_DIR}/zlib")
+    if(EXISTS "${ZLIB_DIR}/ZLIB-static.cmake")
+        include("${ZLIB_DIR}/ZLIB-static.cmake")
+    endif()
+    set(ZLIB_SUPERBUILD_TARGETS_FILE "${ZLIB_DIR}/ZLIB-static.cmake" CACHE FILEPATH
+        "sgns-blockstore ZLIB targets file (consumer-side import)")
+    # The vendored FindZLIB shim (cmake/FindZLIB.cmake - the same module
+    # the sgns-blockstore cmaketemplate injects) makes every
+    # find_package(ZLIB) in this tree - including the one re-run inside
+    # miniocpp-deps.cmake, and the hash-guarded re-run inside
+    # httplibConfig.cmake - resolve ZLIB::ZLIBSTATIC from the artifact
+    # without ever executing ZLIBConfig.cmake (the httplib corruption
+    # trap) and without builtin FindZLIB's artifact-blind library search
+    # (run 40826387117 Windows configure failure). Prepend so it wins
+    # over the builtin module.
+    list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/../cmake")
+    find_package(httplib CONFIG REQUIRED)
+    find_package(miniocpp CONFIG REQUIRED)
+    set(sgns-blockstore_DIR "${_THIRDPARTY_BUILD_DIR}/sgns-blockstore/lib/cmake/sgns-blockstore")
+    find_package(sgns-blockstore CONFIG REQUIRED)
+    # sgns-blockstore's installed config is silent on success - print the
+    # resolved package dir so ON-configure evidence logs show the find.
+    message(STATUS "SGNS_COLD_STORAGE: sgns-blockstore found via ${sgns-blockstore_DIR}")
+endif()
+
 # --------------------------------------------------------
 # Set config of crypto3
 add_library(crypto3::algebra INTERFACE IMPORTED)

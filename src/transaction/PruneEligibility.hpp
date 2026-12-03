@@ -127,6 +127,25 @@ namespace sgns
     };
 
     /**
+     * @brief       CID-keyed verdict of the block-marker lookup (v1.2
+     *              Phase 15, D-02).
+     * @details     The CID-keyed sibling of PrunedLookup WITHOUT the
+     *              VALUE_PRESENT_INVARIANT_VIOLATION leg: a block marker
+     *              legitimately coexists with cold bytes — that is the
+     *              NORMAL post-erase state on a cold node (the erase
+     *              removes the hot value; the cold tier may still hold
+     *              the CID-verified bytes, and evidence — not bytes —
+     *              decides serve-vs-refuse, SC1).
+     */
+    enum class PrunedBlockLookup : uint8_t
+    {
+        PRUNED,    ///< /prune/blk marker present: the block was physically
+                   ///< erased on this node — node-local terminal refusal.
+        NOT_FOUND, ///< No marker: this node never erased the block; cold
+                   ///< bytes (if any) are restorable history (SC2).
+    };
+
+    /**
      * @brief       Structured verdict for one candidate transaction key.
      * @details     Named-evidence discipline (PublicChainInputValidator shape):
      *              fields are recorded only after the check that produces them
@@ -245,6 +264,15 @@ namespace sgns
         /// initial sync. Default 60. A degenerate 0 is rejected at read time
         /// and the member keeps its safe default.
         uint64_t settle_seconds = 60;
+
+        /// D-05 (v1.2 Phase 18): operator consent for a detected
+        /// archive/full -> light downgrade. Default false — a detected
+        /// downgrade DISARMS pruning until this key is explicitly set to
+        /// true in sgns_config.json's "pruning" object after completing
+        /// the operator checklist (see
+        /// notes/18-collectibility-policy-downgrade-interlock.md). One key,
+        /// one home — no second consent surface.
+        bool downgrade_acknowledged = false;
 
         /// Set when FromJSON had to fail-close an enabled request (missing
         /// finality_window); carries the operator-facing reason.
@@ -395,6 +423,22 @@ namespace sgns
         /// same shared RocksDB, direct datastore writes, never broadcast).
         static constexpr std::string_view PRUNE_MARKER_PREFIX = "/prune/tx/";
 
+        /// Node-local BLOCK marker key namespace (v1.2 Phase 15, D-02): the
+        /// CID-keyed sibling of PRUNE_MARKER_PREFIX — presence of a row under
+        /// this prefix is the node-local terminal refusal evidence consulted
+        /// by every cold serve surface (SC1/SC3).
+        static constexpr std::string_view PRUNE_BLOCK_MARKER_PREFIX = "/prune/blk/";
+
+        /// Node-local persisted role-fingerprint key (v1.2 Phase 18, D-07;
+        /// D-C1 one-key-home): the last-run posture record (node_type +
+        /// pruning_enabled + cold_storage_enabled) read-compared-rewritten
+        /// at every startup through the direct raw face. Standalone /prune/
+        /// family key — NEVER swept by GC hot-cleanup (RunHotCleanup deletes
+        /// exactly the block's binary key + its own membership rows) or any
+        /// TxPruner path; never replicated, never broadcast (Pitfall 4 — a
+        /// swept or laundered fingerprint would arm a silent downgrade).
+        static constexpr std::string_view PRUNE_ROLE_FINGERPRINT_KEY = "/prune/role-fingerprint";
+
         /**
          * @brief       Builds the node-local marker key for @p tx_hash.
          * @details     PRUNE_MARKER_PREFIX + hash; the tx PATH travels inside
@@ -470,6 +514,86 @@ namespace sgns
                                                               const std::string                            &tx_hash,
                                                               const SGTransaction::PrunedTransactionRecord &record );
 
+        /**
+         * @brief       Builds the node-local BLOCK marker key for @p cid_string
+         *              (v1.2 Phase 15, D-02; D-C1 home).
+         * @details     PRUNE_BLOCK_MARKER_PREFIX + CID; the erasing
+         *              /prune/tx hash and the erased-at generation travel
+         *              inside the record value because lookups are by CID.
+         * @param[in]   cid_string Block CID (readable string form).
+         * @return      "/prune/blk/&lt;cid_string&gt;".
+         */
+        static std::string BuildPruneBlockMarkerKey( const std::string &cid_string );
+
+        /**
+         * @brief       Answers "was this block erased here?" (D-02, SC1).
+         * @details     Reads the marker at BuildPruneBlockMarkerKey(cid_string)
+         *              through the node-local raw surface. Verdicts: no row
+         *              ⇒ NOT_FOUND (no record — the D-03 fresh-start answer,
+         *              full stop: no backfill, no /prune/tx-scan fallback);
+         *              row present ⇒ PRUNED with the decoded record. A
+         *              malformed marker payload — including a zero-length
+         *              value — is an error result
+         *              (std::errc::bad_message), never a silent verdict
+         *              (T-17-0502 discipline, Pitfall 7). Deliberately NO
+         *              VALUE_PRESENT_INVARIANT_VIOLATION leg: a block marker
+         *              legitimately coexists with cold bytes (see
+         *              PrunedBlockLookup). Writes nothing; O(1) point lookup
+         *              (WR-04: never a scan).
+         * @param[in]   db Committed-state reader.
+         * @param[in]   cid_string Block CID (readable string form).
+         * @return      (verdict, decoded record when a marker decoded), or
+         *              outcome::failure for a raw-read/decode error.
+         */
+        static outcome::result<std::pair<PrunedBlockLookup, std::optional<SGTransaction::PrunedBlockRecord>>>
+        LookupPrunedBlockEntry( crdt::GlobalDB &db, const std::string &cid_string );
+
+        /**
+         * @brief       Builds the production BLOCK marker entry (D-02, D-C1).
+         * @details     The production twin of WritePrunedBlockEntryForTest:
+         *              returns the key/value buffer pair —
+         *              BuildPruneBlockMarkerKey(cid_string) plus a
+         *              PrunedBlockRecord carrying the erasing /prune/tx hash
+         *              back-reference and the erased-at account generation —
+         *              instead of writing it. The caller stages the pair
+         *              into the SAME WriteBatch as the erase and the
+         *              /prune/tx marker (D-01: one commit carries the erase
+         *              plus BOTH markers, so erase-without-marker and
+         *              marker-without-erase are impossible by construction).
+         *              The key home and record shape live HERE — callers
+         *              never rebuild them.
+         * @param[in]   cid_string Block CID (readable string form), resolved
+         *              by the caller for this erase (WR-02: the SAME cid the
+         *              erase targets).
+         * @param[in]   tx_hash The erasing transaction's hash (readable
+         *              string form) — the /prune/tx back-reference.
+         * @param[in]   generation The erased-at account generation threaded
+         *              from TxPruner::RunCycle (D-C4).
+         * @return      (marker key buffer, serialized record buffer).
+         */
+        static std::pair<base::Buffer, base::Buffer> BuildPruneBlockMarkerEntry( const std::string &cid_string,
+                                                                                const std::string &tx_hash,
+                                                                                uint64_t          generation );
+
+        /**
+         * @brief       TEST-ONLY block-marker writer (the TEST-01 seam).
+         * @details     Serializes a PrunedBlockRecord built from
+         *              (@p tx_hash, @p generation) and writes it at the
+         *              block-marker key on the node-local raw surface.
+         *              Production NEVER calls this: the real block-marker
+         *              write joins the erase WriteBatch (D-01).
+         * @note        No production caller may invoke this method.
+         * @param[in]   db Store receiving the marker.
+         * @param[in]   cid_string Block CID (readable string form).
+         * @param[in]   tx_hash The erasing transaction's hash back-reference.
+         * @param[in]   generation The erased-at account generation tag.
+         * @return      outcome::success, or outcome::failure on I/O error.
+         */
+        static outcome::result<void> WritePrunedBlockEntryForTest( crdt::GlobalDB  &db,
+                                                                   const std::string &cid_string,
+                                                                   const std::string &tx_hash,
+                                                                   uint64_t          generation );
+
     private:
         PruneEligibility( crdt::GlobalDB      &globaldb,
                           TransactionManager  &transaction_manager,
@@ -512,6 +636,78 @@ namespace sgns
         PruningConfig config_m;
 
         base::Logger logger_ = base::createLogger( "PruneEligibility" );
+    };
+
+    /**
+     * @brief       [D-05/D-06/D-07, v1.2 Phase 18 — downgrade interlock]
+     *              The persisted role fingerprint: verdict matrix + the
+     *              one CheckAndRewrite entry the startup gate consults.
+     * @details     The record lives at
+     *              PruneEligibility::PRUNE_ROLE_FINGERPRINT_KEY (the
+     *              /prune/ standalone-key family — never swept, never
+     *              broadcast). The downgrade predicate is (prior node_type
+     *              in {Full, Archive}) AND (node_type == Light) AND
+     *              config.enabled — the A2 ruling that ANY
+     *              ReplicatesAllAccounts prior role is a downgrade source,
+     *              not just Archive. Full record:
+     *              notes/18-collectibility-policy-downgrade-interlock.md
+     */
+    struct RoleFingerprint
+    {
+        /**
+         * @brief Every read arm of the fingerprint record, distinct so the
+         *        gate's WARNs and the Tier-1 verdict-matrix legs can never
+         *        mislabel one arm as another.
+         */
+        enum class Verdict
+        {
+            FirstRun,                ///< no prior record: a birth-tiered node — NEVER a downgrade (Pitfall 2)
+            NoDowngrade,             ///< prior posture is not a Full/Archive -> Light+pruning transition
+            DowngradeUnacknowledged, ///< detected downgrade WITHOUT the ack key — DISARM (D-06)
+            DowngradeAcknowledged,   ///< detected downgrade WITH config.downgrade_acknowledged — arm
+            UnreadableDisarm,        ///< unreadable/corrupt prior record — DISARM (fail toward under-erase, Pitfall 3)
+        };
+
+        /**
+         * @brief       Reads the persisted fingerprint, derives the verdict,
+         *              and rewrites the record with the CURRENT posture.
+         * @details     Read arms (the LookupPrunedEntry discipline): GetRaw
+         *              NOT_FOUND => FirstRun (the current posture is
+         *              written — every startup records what it ran as); any
+         *              other read error => UnreadableDisarm (NO write —
+         *              overwriting what could not be read is laundering);
+         *              protobuf parse failure => UnreadableDisarm WITHOUT
+         *              any write — the corrupt record must SURVIVE (no
+         *              laundering an unreadable prior role through one
+         *              reboot; the disarm persists until operator repair).
+         *              On a parsed prior: the predicate decides
+         *              Downgrade{Un,}acknowledged vs NoDowngrade. The
+         *              acknowledged-downgrade and same-posture arms rewrite
+         *              the current posture; the UNACKNOWLEDGED arm
+         *              PRESERVES the prior record — rewriting it to the
+         *              light posture would let a second unacknowledged boot
+         *              read NoDowngrade and arm silently, so the interlock
+         *              holds across ANY number of restarts until the ack
+         *              key is set.
+         * @note        Node-local record, never broadcast. Crash between
+         *              read and write is safe: the prior record survives,
+         *              so the downgrade re-detects at next boot. A failed
+         *              current-posture write is advisory-only (one warn) —
+         *              the stale prior record re-detects next boot, the
+         *              safe direction. NEVER arms on unreadable evidence.
+         * @param[in]   db The node-local raw surface (GetRaw/PutRaw).
+         * @param[in]   config The parsed pruning config (enabled + the ack
+         *              key — the consent input).
+         * @param[in]   node_type The CURRENT node role.
+         * @param[in]   cold_storage_enabled Whether cold storage resolved
+         *              enabled for this boot.
+         * @return      The verdict for the startup gate, or an error result
+         *              the caller must resolve to the SAFE (disarm) arm.
+         */
+        static outcome::result<Verdict> CheckAndRewrite( crdt::GlobalDB      &db,
+                                                         const PruningConfig &config,
+                                                         NodeType             node_type,
+                                                         bool                 cold_storage_enabled );
     };
 } // namespace sgns
 

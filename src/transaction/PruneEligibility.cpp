@@ -11,6 +11,7 @@
 
 #include "transaction/PruneEligibility.hpp"
 
+#include <chrono>
 #include <set>
 
 #include "account/UTXOManager.hpp"
@@ -106,6 +107,16 @@ namespace sgns
              pruning_object["settle_seconds"].GetUint64() > 0 )
         {
             config.settle_seconds = pruning_object["settle_seconds"].GetUint64();
+        }
+
+        // D-05 (v1.2 Phase 18): the downgrade ack key — per-key
+        // type-checked, absent keeps default false (consent must be
+        // EXPLICIT), ill-typed keeps default too (one key, one home — no
+        // second consent surface).
+        if ( pruning_object.HasMember( "downgrade_acknowledged" )
+             && pruning_object["downgrade_acknowledged"].IsBool() )
+        {
+            config.downgrade_acknowledged = pruning_object["downgrade_acknowledged"].GetBool();
         }
 
         if ( config.enabled && !config.finality_window.has_value() )
@@ -281,6 +292,93 @@ namespace sgns
         crdt::GlobalDB::Buffer value_buffer;
         value_buffer.put( record.SerializeAsString() );
         return db.PutRaw( key_buffer, value_buffer );
+    }
+
+    std::string PruneEligibility::BuildPruneBlockMarkerKey( const std::string &cid_string )
+    {
+        // CID-keyed sibling of BuildPruneMarkerKey (D-C1: this is the ONE
+        // home): the CID keys the entry, the erasing /prune/tx hash and the
+        // erased-at generation travel inside the record value (D-02).
+        return std::string( PRUNE_BLOCK_MARKER_PREFIX ) + cid_string;
+    }
+
+    outcome::result<std::pair<PrunedBlockLookup, std::optional<SGTransaction::PrunedBlockRecord>>> PruneEligibility::
+        LookupPrunedBlockEntry( crdt::GlobalDB &db, const std::string &cid_string )
+    {
+        crdt::GlobalDB::Buffer marker_key;
+        marker_key.put( BuildPruneBlockMarkerKey( cid_string ) );
+        auto marker = db.GetRaw( marker_key );
+        if ( marker.has_error() )
+        {
+            if ( marker.error() == storage::DatabaseError::NOT_FOUND )
+            {
+                // No marker: this node never erased the block. D-03 fresh
+                // start: absence IS the NoEvidence answer, full stop — no
+                // backfill, no /prune/tx-scan fallback. Deliberately NO
+                // VALUE_PRESENT_INVARIANT_VIOLATION leg: a block marker
+                // legitimately coexists with cold bytes (the normal
+                // post-erase state on a cold node — evidence, not bytes,
+                // decides serve-vs-refuse, SC1).
+                return std::make_pair( PrunedBlockLookup::NOT_FOUND, std::nullopt );
+            }
+            return outcome::failure( marker.error() );
+        }
+
+        SGTransaction::PrunedBlockRecord record;
+        if ( marker.value().empty()
+             || !record.ParseFromArray( marker.value().data(), static_cast<int>( marker.value().size() ) ) )
+        {
+            // T-17-0502 discipline (Pitfall 7): a malformed marker is an
+            // ERROR, never a silent verdict in either direction. The
+            // explicit empty check: protobuf accepts zero input as a
+            // valid all-defaults encoding, but production NEVER writes an
+            // empty row (BuildPruneBlockMarkerEntry always serializes
+            // nonzero bytes), so a zero-length value is corruption and
+            // must land here too - never a silent PRUNED-with-empty-record
+            // and never a NoEvidence.
+            MarkerLogger()->error( "Pruned block marker for cid {} is malformed", cid_string );
+            return outcome::failure( std::errc::bad_message );
+        }
+
+        // Presence IS the refusal evidence; the record buys operator
+        // CID->tx traceability and feeds Phase 17's ancestry-density
+        // measurement (D-02).
+        return std::make_pair( PrunedBlockLookup::PRUNED, std::move( record ) );
+    }
+
+    std::pair<base::Buffer, base::Buffer> PruneEligibility::BuildPruneBlockMarkerEntry( const std::string &cid_string,
+                                                                                        const std::string &tx_hash,
+                                                                                        uint64_t          generation )
+    {
+        // The production twin of WritePrunedBlockEntryForTest's body (the
+        // BuildPruneMarkerEntry discipline): the SAME key home
+        // (BuildPruneBlockMarkerKey) and record shape, returned as buffers
+        // for the caller to stage into the SAME erase WriteBatch as the
+        // /prune/tx pair (D-01: one commit carries the erase plus BOTH
+        // markers). The record back-references the ERASING tx's /prune/tx
+        // hash and carries the erased-at account generation threaded from
+        // TxPruner::RunCycle (D-02/D-C4).
+        SGTransaction::PrunedBlockRecord record;
+        record.set_pruning_tx_hash( tx_hash );
+        record.set_has_erased_at_generation( true );
+        record.set_erased_at_generation( generation );
+
+        base::Buffer key_buffer;
+        key_buffer.put( BuildPruneBlockMarkerKey( cid_string ) );
+        base::Buffer value_buffer;
+        value_buffer.put( record.SerializeAsString() );
+        return { std::move( key_buffer ), std::move( value_buffer ) };
+    }
+
+    outcome::result<void> PruneEligibility::WritePrunedBlockEntryForTest( crdt::GlobalDB   &db,
+                                                                          const std::string &cid_string,
+                                                                          const std::string &tx_hash,
+                                                                          uint64_t          generation )
+    {
+        // TEST-ONLY (see header): the production write joins the erase
+        // WriteBatch so value XOR markers hold atomically (D-01).
+        auto entry = BuildPruneBlockMarkerEntry( cid_string, tx_hash, generation );
+        return db.PutRaw( entry.first, entry.second );
     }
 
     outcome::result<PruneEvaluationResult> PruneEligibility::Evaluate() const
@@ -591,5 +689,109 @@ namespace sgns
         utxo_manager_m( utxo_manager ),
         config_m( config )
     {
+    }
+
+    outcome::result<RoleFingerprint::Verdict> RoleFingerprint::CheckAndRewrite( crdt::GlobalDB      &db,
+                                                                               const PruningConfig &config,
+                                                                               NodeType             node_type,
+                                                                               bool                 cold_storage_enabled )
+    {
+        // [D-05/D-06/D-07, v1.2 Phase 18 — downgrade interlock] The
+        // persisted role fingerprint's ONE read/compare/rewrite entry.
+        // Fail-toward-under-erase on every failure arm: the SAFE direction
+        // is disarm or no-downgrade, NEVER arm-on-unreadable-evidence.
+        // Full record: notes/18-collectibility-policy-downgrade-interlock.md
+        crdt::GlobalDB::Buffer key;
+        key.put( std::string( PruneEligibility::PRUNE_ROLE_FINGERPRINT_KEY ) );
+
+        // The current-posture rewrite (advisory-write posture, the
+        // WriteEpochWatermark discipline: a failed write is ONE warn,
+        // never an abort — the stale prior record re-detects the
+        // downgrade at next boot, the safe direction).
+        const auto write_current_posture = [&]() {
+            SGTransaction::RoleFingerprintRecord record;
+            record.set_node_type( static_cast<uint32_t>( node_type ) );
+            record.set_pruning_enabled( config.enabled );
+            record.set_cold_storage_enabled( cold_storage_enabled );
+            record.set_written_at_unix_ms( static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch() )
+                    .count() ) );
+            crdt::GlobalDB::Buffer value;
+            value.put( record.SerializeAsString() );
+            auto written = db.PutRaw( key, value );
+            if ( written.has_error() )
+            {
+                MarkerLogger()->warn(
+                    "role fingerprint rewrite failed (advisory; the prior record stands and re-detects next boot)" );
+            }
+        };
+
+        auto prior = db.GetRaw( key );
+        if ( prior.has_error() )
+        {
+            if ( prior.error() == storage::DatabaseError::NOT_FOUND )
+            {
+                // D-07/Pitfall 2: no prior record is a BIRTH-TIERED node —
+                // never a downgrade (a fresh light node's first prune
+                // cycle is not an archive conversion). Record the current
+                // posture so the NEXT boot has a prior to compare.
+                write_current_posture();
+                return RoleFingerprint::Verdict::FirstRun;
+            }
+            // Pitfall 3: an unreadable read resolves SAFE — disarm, never
+            // arm-on-read-failure. NO write on this arm: a read error says
+            // nothing about what the record contains, and overwriting what
+            // could not be read is exactly the laundering the parse-failure
+            // arm below forbids (an unreadable archive-era record must be
+            // able to survive a transient read failure untouched).
+            MarkerLogger()->error(
+                "role fingerprint read failed (code {}) - failing closed to disarm",
+                prior.error().message() );
+            return RoleFingerprint::Verdict::UnreadableDisarm;
+        }
+
+        SGTransaction::RoleFingerprintRecord prev;
+        if ( !prev.ParseFromArray( prior.value().data(), static_cast<int>( prior.value().size() ) ) )
+        {
+            // Pitfall 3 / no-laundering: a corrupt record is an ERROR, never
+            // a silent verdict — and it is NEVER overwritten: overwriting
+            // would launder an unreadable prior role through a single
+            // reboot. The disarm persists until the operator repairs or
+            // acknowledges (T-17-0502 discipline).
+            MarkerLogger()->error(
+                "role fingerprint record is corrupt - failing closed to disarm (record preserved; no overwrite)" );
+            return RoleFingerprint::Verdict::UnreadableDisarm;
+        }
+
+        // The A2 ruling: ANY ReplicatesAllAccounts prior role (Full OR
+        // Archive) transitioning to Light-with-pruning-now is a downgrade.
+        const auto prev_type = static_cast<NodeType>( prev.node_type() );
+        const bool downgrade = sgns::ReplicatesAllAccounts( prev_type )
+                             && node_type == NodeType::Light
+                             && config.enabled;
+
+        if ( downgrade && !config.downgrade_acknowledged )
+        {
+            // The record is PRESERVED on the unacknowledged arm: rewriting
+            // it to the current light posture would let a SECOND unacknow-
+            // edged boot read NoDowngrade and arm silently - the interlock
+            // must hold until the ack key is set, across ANY number of
+            // restarts (a supervisor crash-loop is not consent). Mirrors
+            // the corrupt-record arm's no-overwrite posture.
+            return RoleFingerprint::Verdict::DowngradeUnacknowledged;
+        }
+
+        // The acknowledged-downgrade and same-posture arms rewrite the
+        // current posture (fresh record, no stale-downgrade ghost after a
+        // role change back; crash between read and write is safe - the
+        // prior record survives and re-detects next boot).
+        write_current_posture();
+
+        if ( downgrade )
+        {
+            return RoleFingerprint::Verdict::DowngradeAcknowledged;
+        }
+        return RoleFingerprint::Verdict::NoDowngrade;
     }
 } // namespace sgns
