@@ -178,6 +178,13 @@ namespace sgns
             return tm.GetTransactionByHash( hash );
         }
 
+        static outcome::result<void> ParseRevokeTransaction(
+            TransactionManager      &tm,
+            const GeniusTransaction &tx )
+        {
+            return tm.ParseRevokeTransaction( tx );
+        }
+
         static std::optional<std::vector<crdt::pb::Element>> FilterRegistration(
             TransactionManager      &tm,
             const crdt::pb::Element &element )
@@ -2240,4 +2247,140 @@ TEST_F( RegistrationTransactionE2ETest, RevokePreservesChildUTXOsKeypairNonce )
         << "A former main's delegated-recovery-shaped transaction against a revoked child must fail "
            "CheckTransactionAuthorization once CheckCertifiedParent no longer resolves the child's "
            "certified main";
+}
+
+TEST_F( RegistrationTransactionE2ETest, ParseRevokeTransactionSkipsStaleSequence )
+{
+    const std::string main_addr  = account_->GetAddress();
+    const std::string child_addr = child_account_->GetAddress();
+    const std::string reg_key    = tm_->GetBlockChainBase() + "reg/" + child_addr;
+
+    SGTransaction::DAGStruct reg_dag;
+    reg_dag.set_type( "registration" );
+    reg_dag.set_source_addr( child_addr );
+
+    auto newer_reg = RegistrationTransaction::New(
+        main_addr,
+        /*sequence=*/2,
+        /*metadata=*/"",
+        reg_dag,
+        /*detach_flag=*/false,
+        /*supersedes_sequence=*/1 );
+    newer_reg.MakeSignature( *account_ );
+
+    ASSERT_FALSE( globaldb_m->PutLocal(
+        crdt::HierarchicalKey( reg_key ),
+        base::Buffer( newer_reg.SerializeByteVector() ),
+        newer_reg.GetHash() ).has_error() );
+
+    SGTransaction::DAGStruct revoke_dag;
+    revoke_dag.set_type( "revoke" );
+    revoke_dag.set_source_addr( main_addr );
+
+    auto stale_revoke = std::make_shared<RevokeTransaction>(
+        RevokeTransaction::New( child_addr, /*registration_sequence=*/1, revoke_dag ) );
+    stale_revoke->MakeSignature( *account_ );
+
+    auto parse_result = RegistrationE2ETestAccess::ParseRevokeTransaction( *tm_, *stale_revoke );
+    EXPECT_TRUE( parse_result.has_value() );
+
+    auto stored_data = globaldb_m->Get( reg_key );
+    ASSERT_TRUE( stored_data.has_value() );
+    auto deserialized = tm_->DeSerializeTransaction( stored_data.value() );
+    ASSERT_FALSE( deserialized.has_error() );
+    auto stored_reg = std::dynamic_pointer_cast<RegistrationTransaction>( deserialized.value() );
+    ASSERT_NE( stored_reg, nullptr );
+    EXPECT_EQ( stored_reg->GetSequence(), 2u );
+    EXPECT_FALSE( stored_reg->GetDetachFlag() );
+}
+
+TEST_F( RegistrationTransactionE2ETest, ParseRevokeTransactionSkipsAlreadyDetached )
+{
+    const std::string main_addr  = account_->GetAddress();
+    const std::string child_addr = child_account_->GetAddress();
+    const std::string reg_key    = tm_->GetBlockChainBase() + "reg/" + child_addr;
+
+    SGTransaction::DAGStruct reg_dag;
+    reg_dag.set_type( "registration" );
+    reg_dag.set_source_addr( child_addr );
+
+    auto detached_reg = RegistrationTransaction::New(
+        main_addr,
+        /*sequence=*/1,
+        /*metadata=*/"",
+        reg_dag,
+        /*detach_flag=*/true,
+        /*supersedes_sequence=*/0 );
+    detached_reg.MakeSignature( *account_ );
+
+    ASSERT_FALSE( globaldb_m->PutLocal(
+        crdt::HierarchicalKey( reg_key ),
+        base::Buffer( detached_reg.SerializeByteVector() ),
+        detached_reg.GetHash() ).has_error() );
+
+    SGTransaction::DAGStruct revoke_dag;
+    revoke_dag.set_type( "revoke" );
+    revoke_dag.set_source_addr( main_addr );
+
+    auto revoke_tx = std::make_shared<RevokeTransaction>(
+        RevokeTransaction::New( child_addr, /*registration_sequence=*/1, revoke_dag ) );
+    revoke_tx->MakeSignature( *account_ );
+
+    auto parse_result = RegistrationE2ETestAccess::ParseRevokeTransaction( *tm_, *revoke_tx );
+    EXPECT_TRUE( parse_result.has_value() );
+
+    auto stored_data = globaldb_m->Get( reg_key );
+    ASSERT_TRUE( stored_data.has_value() );
+    auto deserialized = tm_->DeSerializeTransaction( stored_data.value() );
+    ASSERT_FALSE( deserialized.has_error() );
+    auto stored_reg = std::dynamic_pointer_cast<RegistrationTransaction>( deserialized.value() );
+    ASSERT_NE( stored_reg, nullptr );
+    EXPECT_EQ( stored_reg->GetSequence(), 1u );
+    EXPECT_TRUE( stored_reg->GetDetachFlag() );
+}
+
+TEST_F( RegistrationTransactionE2ETest, ParseRevokeTransactionAppliesMatchingRegistration )
+{
+    const std::string main_addr  = account_->GetAddress();
+    const std::string child_addr = child_account_->GetAddress();
+    const std::string reg_key    = tm_->GetBlockChainBase() + "reg/" + child_addr;
+
+    SGTransaction::DAGStruct reg_dag;
+    reg_dag.set_type( "registration" );
+    reg_dag.set_source_addr( child_addr );
+
+    auto active_reg = RegistrationTransaction::New(
+        main_addr,
+        /*sequence=*/1,
+        /*metadata=*/"",
+        reg_dag,
+        /*detach_flag=*/false,
+        /*supersedes_sequence=*/0 );
+    active_reg.MakeSignature( *account_ );
+
+    ASSERT_FALSE( globaldb_m->PutLocal(
+        crdt::HierarchicalKey( reg_key ),
+        base::Buffer( active_reg.SerializeByteVector() ),
+        active_reg.GetHash() ).has_error() );
+
+    SGTransaction::DAGStruct revoke_dag;
+    revoke_dag.set_type( "revoke" );
+    revoke_dag.set_source_addr( main_addr );
+
+    auto revoke_tx = std::make_shared<RevokeTransaction>(
+        RevokeTransaction::New( child_addr, /*registration_sequence=*/1, revoke_dag ) );
+    revoke_tx->MakeSignature( *account_ );
+
+    auto parse_result = RegistrationE2ETestAccess::ParseRevokeTransaction( *tm_, *revoke_tx );
+    EXPECT_TRUE( parse_result.has_value() );
+
+    auto stored_data = globaldb_m->Get( reg_key );
+    ASSERT_TRUE( stored_data.has_value() );
+    auto deserialized = tm_->DeSerializeTransaction( stored_data.value() );
+    ASSERT_FALSE( deserialized.has_error() );
+    auto stored_reg = std::dynamic_pointer_cast<RegistrationTransaction>( deserialized.value() );
+    ASSERT_NE( stored_reg, nullptr );
+    EXPECT_EQ( stored_reg->GetMainAddress(), main_addr );
+    EXPECT_EQ( stored_reg->GetSequence(), 1u );
+    EXPECT_TRUE( stored_reg->GetDetachFlag() );
 }
