@@ -2761,66 +2761,80 @@ namespace sgns
         return outcome::success();
     }
 
-    outcome::result<void> TransactionManager::ParseRevokeTransaction( const GeniusTransaction &tx )
-    {
-        auto revoke_tx = dynamic_cast<const RevokeTransaction *>( &tx );
-        if ( !revoke_tx )
-        {
-            m_logger->error( "ParseRevokeTransaction: dynamic_cast<RevokeTransaction> failed" );
-            return std::errc::invalid_argument;
-        }
+outcome::result<void> TransactionManager::ParseRevokeTransaction(const GeniusTransaction& tx) {
+	auto revoke_tx = dynamic_cast<const RevokeTransaction*>(&tx);
+	if(!revoke_tx) {
+		m_logger->error("ParseRevokeTransaction: dynamic_cast<RevokeTransaction> failed");
+		return std::errc::invalid_argument;
+	}
 
-        std::string reg_key       = GetBlockChainBase() + "reg/" + revoke_tx->GetChildAddress();
-        auto        existing_data = globaldb_m->Get( reg_key );
-        if ( !existing_data.has_value() )
-        {
-            m_logger->warn( "ParseRevokeTransaction: no reg/ record found for child {} — nothing to update",
-                            revoke_tx->GetChildAddress() );
-            return outcome::success();
-        }
+	std::string reg_key = GetBlockChainBase() + "reg/" + revoke_tx->GetChildAddress();
+	auto existing_data = globaldb_m->Get(reg_key);
+	if(!existing_data.has_value()) {
+		m_logger->warn("ParseRevokeTransaction: no reg/ record found for child {} — nothing to update",
+					   revoke_tx->GetChildAddress());
+		return outcome::success();
+	}
 
-        auto maybe_existing_tx = DeSerializeTransaction( existing_data.value() );
-        if ( maybe_existing_tx.has_error() || maybe_existing_tx.value()->GetType() != "registration" )
-        {
-            m_logger->warn( "ParseRevokeTransaction: reg/ record for child {} is missing or not a registration — "
-                            "nothing to update",
-                            revoke_tx->GetChildAddress() );
-            return outcome::success();
-        }
+	auto maybe_existing_tx = DeSerializeTransaction(existing_data.value());
+	if(maybe_existing_tx.has_error() || maybe_existing_tx.value()->GetType() != "registration") {
+		m_logger->warn(
+			"ParseRevokeTransaction: reg/ record for child {} is missing or not a registration — "
+			"nothing to update",
+			revoke_tx->GetChildAddress());
+		return outcome::success();
+	}
 
-        auto existing_reg = std::dynamic_pointer_cast<RegistrationTransaction>( maybe_existing_tx.value() );
-        if ( !existing_reg )
-        {
-            m_logger->warn( "ParseRevokeTransaction: reg/ record for child {} did not cast to RegistrationTransaction",
-                            revoke_tx->GetChildAddress() );
-            return outcome::success();
-        }
+	auto existing_reg = std::dynamic_pointer_cast<RegistrationTransaction>(maybe_existing_tx.value());
+	if(!existing_reg) {
+		m_logger->warn("ParseRevokeTransaction: reg/ record for child {} did not cast to RegistrationTransaction",
+					   revoke_tx->GetChildAddress());
+		return outcome::success();
+	}
 
-        SGTransaction::DAGStruct updated_dag;
-        updated_dag.set_type( "registration" );
-        updated_dag.set_source_addr( revoke_tx->GetChildAddress() );
+	if(existing_reg->GetDetachFlag()) {
+		m_logger->info("ParseRevokeTransaction: reg/{} is already detached — skipping revoke tx={}",
+					   revoke_tx->GetChildAddress(),
+					   revoke_tx->GetHash());
+		return outcome::success();
+	}
 
-        auto updated_reg = RegistrationTransaction::New( existing_reg->GetMainAddress(),
-                                                          existing_reg->GetSequence(),
-                                                          existing_reg->GetMetadata(),
-                                                          updated_dag,
-                                                          /*detach_flag=*/true,
-                                                          existing_reg->GetSupersedesSequence() );
+	if(revoke_tx->GetRegistrationSequence() != existing_reg->GetSequence()) {
+		m_logger->warn(
+			"ParseRevokeTransaction: sequence mismatch for child {}: revoke={}, stored={} — "
+			"skipping stale revoke tx={}",
+			revoke_tx->GetChildAddress(),
+			revoke_tx->GetRegistrationSequence(),
+			existing_reg->GetSequence(),
+			revoke_tx->GetHash());
+		return outcome::success();
+	}
 
-        auto put_result = globaldb_m->PutLocal( crdt::HierarchicalKey( reg_key ),
-                                                base::Buffer( updated_reg.SerializeByteVector() ),
-                                                revoke_tx->GetHash() );
-        if ( put_result.has_error() )
-        {
-            m_logger->error( "ParseRevokeTransaction: failed to write updated reg/ record for child {}",
-                             revoke_tx->GetChildAddress() );
-            return put_result.error();
-        }
+	SGTransaction::DAGStruct updated_dag;
+	updated_dag.set_type("registration");
+	updated_dag.set_source_addr(revoke_tx->GetChildAddress());
 
-        m_logger->info( "ParseRevokeTransaction: applied revoke — reg/{} detach_flag set to true",
-                        revoke_tx->GetChildAddress() );
-        return outcome::success();
-    }
+	auto updated_reg = RegistrationTransaction::New(existing_reg->GetMainAddress(),
+													existing_reg->GetSequence(),
+													existing_reg->GetMetadata(),
+													updated_dag,
+													/*detach_flag=*/true,
+													existing_reg->GetSupersedesSequence());
+
+	auto put_result = globaldb_m->PutLocal(crdt::HierarchicalKey(reg_key),
+										   base::Buffer(updated_reg.SerializeByteVector()),
+										   revoke_tx->GetHash());
+	if(put_result.has_error()) {
+		m_logger->error("ParseRevokeTransaction: failed to write updated reg/ record for child {}",
+						revoke_tx->GetChildAddress());
+		return put_result.error();
+	}
+
+	m_logger->info("ParseRevokeTransaction: applied revoke — reg/{} detach_flag set to true",
+				   revoke_tx->GetChildAddress());
+	return outcome::success();
+}
+
 
     outcome::result<void> TransactionManager::RevertRevokeTransaction( const GeniusTransaction & /*tx*/ )
     {
