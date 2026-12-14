@@ -4,6 +4,7 @@
 #include <memory>
 #include <chrono>
 #include <atomic>
+#include <functional>
 
 #include <libp2p/host/host.hpp>
 #include <ipfs_lite/ipfs/merkledag/impl/merkledag_service_impl.hpp>
@@ -36,6 +37,13 @@ namespace sgns::crdt
         using Logger             = base::Logger;
         using BlockCallback      = Graphsync::BlockCallback;
 
+        /// @brief Injectable steady-clock source (D-06/D-07): NEW timing state
+        ///        (stats recency; later decay/idle horizons) reads through it
+        ///        so logic-level tests are hermetic. The existing getNode
+        ///        budget and the blacklist/CID-failure timestamps keep their
+        ///        current time sources untouched.
+        using SteadyClockFn = std::function<std::chrono::steady_clock::time_point()>;
+
         // New peer registry types
         using PeerKey      = size_t; // Unique identifier for a peer in our registry
         using PeerEntry    = std::pair<PeerId, std::vector<Multiaddress>>;
@@ -49,7 +57,8 @@ namespace sgns::crdt
             TIMED_OUT,             ///< The request has timed out
             DAGSYNCER_NOT_STARTED, ///< Start wasn't called, or StopSync was called
             GRAPHSYNC_IS_NULL,     ///< Graphsync member is nullptr
-            HOST_IS_NULL,          ///< Graphsync member is nullptr
+            HOST_IS_NULL,          ///< Host member is nullptr
+            IN_FLIGHT_BLOCKED,     ///< The vendored one-in-flight guard blocked this fetch attempt (the peer was not tried)
         };
 
         struct BlacklistEntry
@@ -65,9 +74,60 @@ namespace sgns::crdt
             }
         };
 
+        /// @brief Per-CID serving-peer attribution record (VEND-01): armed by
+        ///        getNode immediately before RequestNode so a delivered block
+        ///        credits the peer whose accepted request it answered -
+        ///        zombie late-deliveries included. Torn down only on
+        ///        generation-matched terminal observation (VEND-02).
+        /// @note Because the vendored layer admits exactly one in-flight
+        ///       request per CID (its one-in-flight guard) and SuperGenius
+        ///       issues only empty selectors (one block per response), the
+        ///       CID-keyed carry is unambiguous for this deployment's request
+        ///       pattern; selectors/batching would require re-validation.
+        struct AttributionEntry
+        {
+            PeerKey  peer;           ///< registry key of the peer whose request armed this entry
+            uint64_t generation = 0; ///< arm-time generation; stale-signal teardown guard
+        };
+
+        /// @brief Per-peer verification counters (REL-01/OBS-01, stats v0).
+        /// @note The first event creates the entry (the P6 asymmetry fix:
+        ///       credit on a never-failed peer must be observable); a
+        ///       successful serve never resets dial_failures (SC#3).
+        struct PeerReliabilityStats
+        {
+            uint64_t dial_attempts = 0; ///< RequestNode calls issued to this peer
+            uint64_t dial_failures = 0; ///< connection-class failures (BlackListPeer path only)
+            uint64_t blocks_served = 0; ///< attributed serve-credit events
+            std::chrono::steady_clock::time_point last_dial_failure{}; ///< injected-clock recency
+            std::chrono::steady_clock::time_point last_serve{};        ///< injected-clock recency
+        };
+
+        /// @brief By-value copy of the whole per-peer stats table.
+        using PeerStatsSnapshot = std::map<PeerKey, PeerReliabilityStats>;
+
+        /// @brief Pure, side-effect-free view of one peer's blacklist state.
+        struct BlacklistSnapshot
+        {
+            uint64_t failures           = 0;  ///< consecutive failures
+            uint64_t backoff_attempts   = 0;  ///< expiry-driven retries observed
+            uint64_t backoff_timeout_ms = 0;  ///< getBackoffTimeout(failures-1, ever_connected) preview
+            bool     ever_connected     = false; ///< connection credit flag
+        };
+
+        /// @brief Per-fetch skip-reason counters (D-03 v0: in-flight-blocked
+        ///        only; later plans extend with no-route /
+        ///        all-peers-exhausted so zombie frequency is measurable
+        ///        without log forensics).
+        struct SkipReasonCounters
+        {
+            uint64_t in_flight_blocked = 0; ///< fetch attempts failed fast by the vendored one-in-flight guard
+        };
+
         GraphsyncDAGSyncer( std::shared_ptr<IpfsDatastore> block_datastore,
                             std::shared_ptr<Graphsync>     graphsync,
-                            std::shared_ptr<libp2p::Host>  host );
+                            std::shared_ptr<libp2p::Host>  host,
+                            SteadyClockFn                  steadyNow = nullptr );
 
         ~GraphsyncDAGSyncer() override
         {
@@ -192,6 +252,40 @@ namespace sgns::crdt
          */
         static void SetBlacklistBackoffTimeoutForTest( uint64_t override_ms );
 
+        /**
+         * @brief By-value copy of the per-peer reliability stats table
+         *        (dial_attempts / dial_failures / blocks_served, OBS-01).
+         * @return snapshot map keyed by registry PeerKey; empty when no
+         *         verified event has been recorded yet.
+         * @note Observation seam for tests and (later) the health rollup;
+         *       takes peer_stats_mutex_ alone - the one-map-one-mutex
+         *       convention; never mutates.
+         */
+        PeerStatsSnapshot GetPeerStatsSnapshot() const;
+
+        /**
+         * @brief Pure snapshot of one peer's blacklist entry.
+         * @param peer registry peer whose blacklist state is observed.
+         * @return failures / backoff_attempts / ever_connected as stored,
+         *         plus the backoff the entry currently yields via
+         *         getBackoffTimeout(failures-1, ever_connected); a peer
+         *         with no entry reports the all-zero default snapshot.
+         * @note Unlike IsOnBlackList, reads NEVER mutate on expiry (the
+         *       P13 observer-effect anti-pattern): backoff_attempts and
+         *       timestamp are untouched, so repeated reads return
+         *       byte-identical snapshots.
+         */
+        BlacklistSnapshot GetBlacklistSnapshot( const PeerId &peer ) const;
+
+        /**
+         * @brief Point-in-time copy of the per-fetch skip-reason counters (D-03).
+         * @return current counter values.
+         * @note Test/rollup observation seam; the getNode fetch loop is the
+         *       sole writer. In-flight-blocked failures never
+         *       connection-blacklist any peer (D-01).
+         */
+        SkipReasonCounters GetSkipReasonCounters() const;
+
         void                  InitCIDBlock( const CID &cid ) override;
         bool                  IsCIDInCache( const CID &cid ) const override;
         outcome::result<void> DeleteCIDBlock( const CID &cid ) override;
@@ -208,7 +302,8 @@ namespace sgns::crdt
         outcome::result<ipfs_lite::ipfs::graphsync::Subscription> RequestNode(
             const PeerId                              &peer,
             boost::optional<std::vector<Multiaddress>> address,
-            const CID                                 &root_cid ) const;
+            const CID                                 &root_cid,
+            uint64_t                                   attribution_generation ) const;
 
         void RequestProgressCallback( ResponseStatusCode code, const std::vector<Extension> &extensions ) const;
         void BlockReceivedCallback( const CID &cid, common::Buffer buffer );
@@ -253,6 +348,31 @@ namespace sgns::crdt
         bool HasRecentCIDFailure( const PeerId &peer, const CID &cid ) const;
         void ClearCIDFailure( const PeerId &peer, const CID &cid ) const;
 
+        /// @name Attribution-carry leaf helpers (VEND-01/VEND-02)
+        /// Each locks attribution_mutex_ alone - never another map's lock,
+        /// never a callback or logging-heavy work under the lock.
+        ///@{
+        uint64_t                    ArmAttribution( const CID &cid, PeerKey peer ) const;
+        boost::optional<AttributionEntry> LookupAttribution( const CID &cid ) const;
+        void                        TeardownAttributionIfGeneration( const CID &cid, uint64_t generation ) const;
+        ///@}
+
+        /// @name Per-peer stats leaf helpers (REL-01/OBS-01 stats v0)
+        /// Each locks peer_stats_mutex_ alone; the first event creates the
+        /// entry; one debug-level log line per event class (P12/OBS-01).
+        ///@{
+        void RecordPeerDialAttempt( PeerKey peer ) const;
+        void RecordPeerServed( PeerKey peer ) const;
+        void RecordPeerDialFailure( PeerKey peer ) const;
+        ///@}
+
+        /// D-03 skip-reason counter leaf (in-flight-blocked class only).
+        void RecordInFlightBlocked() const;
+
+        /// Registry reverse lookup (PeerId -> PeerKey) so BlackListPeer can
+        /// record stats without changing its PeerId-facing signature.
+        boost::optional<PeerKey> FindPeerKey( const PeerId &peer ) const;
+
         bool             started_ = false;
         std::vector<CID> unexpected_blocks;
 
@@ -296,6 +416,28 @@ namespace sgns::crdt
         // Track last graphsync response code per CID to distinguish connectivity from content failures
         mutable std::map<CID, ResponseStatusCode> request_status_;
         mutable std::mutex                        request_status_mutex_;
+
+        // Per-CID serving-peer attribution (VEND-01): armed by getNode right
+        // before RequestNode so BlockReceivedCallback credits the peer whose
+        // accepted request the block answers; generation-guarded teardown on
+        // terminal observation only (VEND-02 - budget expiry and fail-fast
+        // abort keep the entry so a late zombie delivery still credits).
+        mutable std::map<CID, AttributionEntry> request_attribution_;
+        mutable std::mutex                      attribution_mutex_;
+        mutable uint64_t                        attribution_generation_ = 0; // guarded by attribution_mutex_
+
+        // Per-peer verification counters (REL-01/OBS-01 stats v0); a sixth
+        // independent map - never locked jointly with any other.
+        mutable PeerStatsSnapshot peer_stats_;
+        mutable std::mutex        peer_stats_mutex_;
+
+        // Per-fetch skip-reason counters (D-03)
+        mutable SkipReasonCounters skip_counters_;
+        mutable std::mutex         skip_counters_mutex_;
+
+        /// Injected steady clock (D-06); the ctor binds nullptr to
+        /// steady_clock::now() so production behavior is unchanged.
+        SteadyClockFn steady_now_;
 
         std::map<CID, std::shared_ptr<ipfs_lite::ipld::IPLDNode>> received_blocks_;
 
