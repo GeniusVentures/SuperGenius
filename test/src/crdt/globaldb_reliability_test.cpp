@@ -52,6 +52,8 @@
 
 #include "base/sgns_version.hpp"
 
+#include "../graphsync/blacklist_backoff_guard.hpp"
+
 #include <boost/optional.hpp>
 #include <cstdint>
 #include <map>
@@ -522,4 +524,317 @@ TEST_F( GlobaldbReliabilityTest, FailoverCreditRealSwarm )
     const auto deadBlacklist = joinerSyncer->GetBlacklistSnapshot( deadPeer );
     EXPECT_FALSE( deadBlacklist.ever_connected );
     EXPECT_GE( deadBlacklist.failures, 1U );
+}
+
+/// SC#2/ATTR-03 real-swarm proof: after a served parent block, the joiner's
+/// route entries for the CHILD CIDs lead with the actual serving peer, and
+/// the subtree fetch completes without ever dialing the fabricated peer -
+/// subtree fetchability no longer depends on any dead peer's dialability.
+///
+/// Data shape: a three-deep put chain on one topic (the erase suite's
+/// chained-head shape) - every delta links the current head, so the head
+/// delta_c carries delta_b as its child link, delta_b carries delta_a, and
+/// the joiner's root job walks the chain.
+///
+/// Real-swarm behavior this scenario documents honestly (found while
+/// building it): the announcements of the intermediate deltas are cached on
+/// the publisher and redelivered to the joiner on mesh join, so the child
+/// fetches run BEFORE the head's own fetch. Two consequences, both by
+/// design: (1) the live peer accumulates serve credit first, so the head's
+/// getNode resolves to the live peer through the ADVISORY reliability
+/// ordering (plan 01-02 - a proven-good peer outranks an unknown route
+/// entry) and the fabricated route-first entry is never dialed in this
+/// scenario - the genuine route-first failover dial is FailoverCreditReal-
+/// Swarm's proof, where both peers are still unknown; (2) the child CIDs'
+/// route entries come from the announcements of the SERVING peer and/or the
+/// ATTR-03 credit path - both name the same serving peer, so "leads with
+/// the serving peer" holds for either source, and the fabricated peer
+/// never enters any child list. The one fabricated route entry (the head,
+/// first in its list) plus the zero dead dials plus the whole-chain
+/// convergence through the live peer are the observable contract.
+TEST_F( GlobaldbReliabilityTest, ChildRoutesRealSwarm )
+{
+    auto nodes = std::make_unique<GlobaldbReliabilityTest::NodeCollection>();
+    nodes->addNode( "globaldb_reliability_childroutes_publisher" );
+    nodes->addNode( "globaldb_reliability_childroutes_joiner" );
+    ASSERT_EQ( nodes->getNodes().size(), 2U );
+    auto &publisher = *nodes->getNodes()[0].db;
+    auto &joiner    = *nodes->getNodes()[1].db;
+    ASSERT_FALSE( publisher.AddBroadcastTopic( GlobaldbReliabilityTest::kTopic ).has_error() );
+    ASSERT_FALSE( joiner.AddBroadcastTopic( GlobaldbReliabilityTest::kTopic ).has_error() );
+    joiner.AddListenTopic( GlobaldbReliabilityTest::kTopic );
+
+    // The put chain: every delta links the current head, so the final head
+    // delta_c carries delta_b as its child link, delta_b carries delta_a.
+    const auto entry_a = GlobaldbReliabilityTest::SeedEntryOn(
+        publisher, "/reliability/child/a", "CHILD_VALUE_A", { GlobaldbReliabilityTest::kTopic } );
+    const auto entry_b = GlobaldbReliabilityTest::SeedEntryOn(
+        publisher, "/reliability/child/b", "CHILD_VALUE_B", { GlobaldbReliabilityTest::kTopic } );
+    const auto entry_c = GlobaldbReliabilityTest::SeedEntryOn(
+        publisher, "/reliability/child/c", "CHILD_VALUE_C", { GlobaldbReliabilityTest::kTopic } );
+    ASSERT_TRUE( GlobaldbReliabilityTest::headListContains( publisher, entry_c.cid ) );
+    ASSERT_FALSE( GlobaldbReliabilityTest::headListContains( publisher, entry_b.cid ) );
+
+    auto       joinerSyncer = joiner.GetDagSyncer();
+    const auto deadPeer     = makePeerId( 0xB1 );
+    const auto livePeer     = nodes->getNodes()[0].pubsub->GetHost()->getId();
+    ASSERT_TRUE( joinerSyncer != nullptr );
+
+    // D-08: the fabricated dead route goes FIRST for the ROOT (the head
+    // entry_c) only - the child CIDs never receive a fabricated entry.
+    joinerSyncer->AddRoute( entry_c.cid, deadPeer, { makeUnroutableAddress() } );
+
+    // Precondition: the fabricated entry is the joiner's only route so far.
+    const auto orderBefore = sgns::crdt::GraphsyncDAGSyncerTest::RouteOrderFor( *joinerSyncer, entry_c.cid );
+    ASSERT_EQ( orderBefore.size(), 1U );
+    ASSERT_EQ( orderBefore.front(), deadPeer );
+
+    // One-direction dial, then watch the fetch phase from the very first
+    // moment: the cached announcements redeliver on mesh join and the child
+    // fetches start immediately.
+    nodes->connectNodes( 0, 1 );
+
+    // Child-route order while the fetches are in flight. A child's route
+    // entries exist from its announcement (the serving peer's own
+    // publication) or its parent's ATTR-03 credit (BlockReceivedCallback
+    // adds the serving peer for each served parent's links) until the
+    // child's own persistence erases them (addNode) - a window that spans
+    // the child's whole getNode wait cycle (the 100 ms wait-poll cadence),
+    // observed here by polling from the connect itself.
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        {
+            for ( const auto *child : { &entry_b, &entry_a } )
+            {
+                const auto order = sgns::crdt::GraphsyncDAGSyncerTest::RouteOrderFor( *joinerSyncer, child->cid );
+                if ( !order.empty() && order.front() == livePeer )
+                {
+                    return true;
+                }
+            }
+            return false;
+        },
+        WAIT_TIMEOUT,
+        "a child CID's route entries lead with the live serving peer",
+        nullptr );
+
+    // Head-route order: the announcement appended the live route AFTER the
+    // fabricated one - [fabricated-dead, live] (the failover setup).
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        {
+            const auto order = sgns::crdt::GraphsyncDAGSyncerTest::RouteOrderFor( *joinerSyncer, entry_c.cid );
+            return order.size() == 2 && order[0] == deadPeer && order[1] == livePeer;
+        },
+        WAIT_TIMEOUT,
+        "announcement appended the live route after the fabricated dead one",
+        nullptr );
+
+    // Backstop broadcast (the erase suite's Rebroadcast trigger) in case
+    // the mesh-join cache delivery missed any head.
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        { return nodes->getNodes()[0].pubsub->getPeerCount(
+                   GlobaldbReliabilityTest::fullTopicName( GlobaldbReliabilityTest::kTopic ) ) >= 1; },
+        WAIT_TIMEOUT,
+        "publisher learned the joiner's topic subscription",
+        nullptr );
+    EXPECT_OUTCOME_TRUE_1( publisher.GetCRDTDataStore()->BroadcastHeadsForTopics( { GlobaldbReliabilityTest::kTopic } ) );
+
+    // The subtree completes through the serving peer: every chain value
+    // applied, every chain block persisted, the head sealed and recorded.
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        {
+            return GlobaldbReliabilityTest::entryApplied( joiner, entry_a ) &&
+                   GlobaldbReliabilityTest::entryApplied( joiner, entry_b ) &&
+                   GlobaldbReliabilityTest::entryApplied( joiner, entry_c ) &&
+                   joiner.GetRaw( GlobaldbReliabilityTest::blockKeyOf( entry_b.cid ) ).has_value() &&
+                   joiner.GetRaw( GlobaldbReliabilityTest::blockKeyOf( entry_a.cid ) ).has_value() &&
+                   GlobaldbReliabilityTest::rawSealKeyPresent( joiner, entry_c.cid ) &&
+                   GlobaldbReliabilityTest::headListContains( joiner, entry_c.cid );
+        },
+        WAIT_TIMEOUT,
+        "joiner completed the subtree walk and converged on the chained head",
+        nullptr );
+
+    // The whole chain was served by the live peer (exactly-once per block).
+    EXPECT_GE( GlobaldbReliabilityTest::blocksServedOf( *joinerSyncer, livePeer ), 3U );
+
+    // The fabricated peer was never dialed anywhere in this scenario: the
+    // child fetches never had it in their route lists, and the head's own
+    // fetch resolved to the live peer through the advisory ordering (the
+    // live peer's accumulated serve credit outranks the unknown fabricated
+    // route-first entry - the designed REL-02 demotion). Subtree
+    // fetchability independent of any dead peer's dialability (ATTR-03).
+    EXPECT_EQ( GlobaldbReliabilityTest::dialAttemptsOf( *joinerSyncer, deadPeer ), 0U );
+    EXPECT_FALSE( joinerSyncer->GetBlacklistSnapshot( deadPeer ).ever_connected );
+}
+
+/// SC#1..SC#5 integration proof: a fresh joiner converges end-to-end through
+/// the reachable peers with the fabricated dead route ahead of them, with
+/// bounded, escalating (never flat-treadmill) dials to the dead peer -
+/// observed through the stats and blacklist snapshots, never log forensics.
+///
+/// Topology: publisher + joiner + a second live peer. The joiner starts with
+/// ONLY the fabricated dead route (injected through the broadcaster's public
+/// AddSingleCIDInfo - the D-08 fabricated PeerId/address pair, plus the
+/// fetch trigger, with no live route yet), so the first fetches exhaust the
+/// dead route and the failed-root retry ladder re-dials it at ladder
+/// cadence; once both live peers' announcements arrive, convergence routes
+/// through a live option.
+TEST_F( GlobaldbReliabilityTest, EndToEndConvergenceBoundedDials )
+{
+    // The flat 100 ms backoff compression (the finality-fault suite's RAII
+    // guard) for the whole scenario: ladder releases become observable
+    // inside the test window. Restored on every exit path.
+    const sgns::crdt::BlacklistBackoffGuard backoffGuard( 100 );
+
+    auto nodes = std::make_unique<GlobaldbReliabilityTest::NodeCollection>();
+    nodes->addNode( "globaldb_reliability_e2e_publisher" );
+    nodes->addNode( "globaldb_reliability_e2e_joiner" );
+    nodes->addNode( "globaldb_reliability_e2e_second_live" );
+    ASSERT_EQ( nodes->getNodes().size(), 3U );
+    auto &publisher = *nodes->getNodes()[0].db;
+    auto &joiner    = *nodes->getNodes()[1].db;
+    auto &second    = *nodes->getNodes()[2].db;
+    ASSERT_FALSE( publisher.AddBroadcastTopic( GlobaldbReliabilityTest::kTopic ).has_error() );
+    ASSERT_FALSE( joiner.AddBroadcastTopic( GlobaldbReliabilityTest::kTopic ).has_error() );
+    joiner.AddListenTopic( GlobaldbReliabilityTest::kTopic );
+    ASSERT_FALSE( second.AddBroadcastTopic( GlobaldbReliabilityTest::kTopic ).has_error() );
+    second.AddListenTopic( GlobaldbReliabilityTest::kTopic );
+
+    // The publisher seeds the shared value while everyone is offline.
+    const auto entry = GlobaldbReliabilityTest::SeedEntryOn(
+        publisher, "/reliability/e2e", "E2E_VALUE", { GlobaldbReliabilityTest::kTopic } );
+    ASSERT_TRUE( GlobaldbReliabilityTest::headListContains( publisher, entry.cid ) );
+
+    // The second live peer converges FIRST (its own copy of the head - the
+    // second live route the joiner will see).
+    nodes->connectNodes( 0, 2 );
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        { return nodes->getNodes()[0].pubsub->getPeerCount(
+                   GlobaldbReliabilityTest::fullTopicName( GlobaldbReliabilityTest::kTopic ) ) >= 1; },
+        WAIT_TIMEOUT,
+        "publisher learned the second live peer's topic subscription",
+        nullptr );
+    EXPECT_OUTCOME_TRUE_1( publisher.GetCRDTDataStore()->BroadcastHeadsForTopics( { GlobaldbReliabilityTest::kTopic } ) );
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        {
+            return GlobaldbReliabilityTest::entryApplied( second, entry ) &&
+                   GlobaldbReliabilityTest::rawSealKeyPresent( second, entry.cid ) &&
+                   GlobaldbReliabilityTest::headListContains( second, entry.cid );
+        },
+        WAIT_TIMEOUT,
+        "second live peer converged on the seeded head",
+        nullptr );
+
+    auto       joinerSyncer = joiner.GetDagSyncer();
+    const auto deadPeer     = makePeerId( 0xC3 );
+    ASSERT_TRUE( joinerSyncer != nullptr );
+
+    // The joiner starts with ONLY the fabricated dead route and the fetch
+    // trigger it implies - no live route, no live announcement yet (the
+    // joiner is still offline from both live peers).
+    {
+        const auto deadBytes = deadPeer.toVector();
+        const std::string deadIdBytes( reinterpret_cast<const char *>( deadBytes.data() ), deadBytes.size() );
+        ASSERT_TRUE( joiner.GetBroadcaster()->AddSingleCIDInfo( entry.cid.toString().value(),
+                                                                deadIdBytes,
+                                                                "/ip4/127.0.0.2/tcp/9" ) );
+    }
+
+    // First fetch: the fabricated-only route is dialed once, fails, and the
+    // root job exhausts - the retry ladder owns the re-attempts.
+    ASSERT_WAIT_FOR_CONDITION( [&] { return GlobaldbReliabilityTest::dialAttemptsOf( *joinerSyncer, deadPeer ) >= 1; },
+                               WAIT_TIMEOUT,
+                               "initial dial on the fabricated peer was observed",
+                               nullptr );
+    const auto backoffAtFirstDial = joinerSyncer->GetBlacklistSnapshot( deadPeer ).backoff_attempts;
+
+    // The first ladder retry (FAILED_ROOT_RETRY_BASE_DELAY, 5 s) re-dials
+    // the fabricated peer after the 100 ms backoff release - the release
+    // observation is what grows backoff_attempts (escalating, never
+    // resetting).
+    ASSERT_WAIT_FOR_CONDITION( [&] { return GlobaldbReliabilityTest::dialAttemptsOf( *joinerSyncer, deadPeer ) >= 2; },
+                               WAIT_TIMEOUT,
+                               "first ladder retry re-dialed the fabricated peer after the backoff release",
+                               nullptr );
+    const auto backoffAtFirstRetry = joinerSyncer->GetBlacklistSnapshot( deadPeer ).backoff_attempts;
+    EXPECT_GE( backoffAtFirstRetry, 1U );
+
+    // Inject the live routes: connect the joiner to BOTH live peers
+    // (one-direction dials, each awaited), then both live peers broadcast
+    // their heads - the announcements append live routes AFTER the
+    // fabricated one and flip the failed root job back to PENDING.
+    nodes->connectNodes( 0, 1 );
+    nodes->connectNodes( 2, 1 );
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        {
+            return nodes->getNodes()[0].pubsub->getPeerCount(
+                       GlobaldbReliabilityTest::fullTopicName( GlobaldbReliabilityTest::kTopic ) ) >= 1 &&
+                   nodes->getNodes()[2].pubsub->getPeerCount(
+                       GlobaldbReliabilityTest::fullTopicName( GlobaldbReliabilityTest::kTopic ) ) >= 1;
+        },
+        WAIT_TIMEOUT,
+        "both live peers learned the joiner's topic subscription",
+        nullptr );
+    EXPECT_OUTCOME_TRUE_1( publisher.GetCRDTDataStore()->BroadcastHeadsForTopics( { GlobaldbReliabilityTest::kTopic } ) );
+    EXPECT_OUTCOME_TRUE_1( second.GetCRDTDataStore()->BroadcastHeadsForTopics( { GlobaldbReliabilityTest::kTopic } ) );
+
+    // Convergence through a reachable peer, and head equality with the
+    // publisher (the head map: which CIDs head which topics).
+    ASSERT_WAIT_FOR_CONDITION(
+        [&]
+        {
+            return GlobaldbReliabilityTest::entryApplied( joiner, entry ) &&
+                   GlobaldbReliabilityTest::rawSealKeyPresent( joiner, entry.cid ) &&
+                   GlobaldbReliabilityTest::headListContains( joiner, entry.cid );
+        },
+        WAIT_TIMEOUT,
+        "joiner converged end-to-end through a reachable live peer",
+        nullptr );
+    const auto joinerHeads   = joiner.GetCRDTHeadList();
+    const auto publisherHeads = publisher.GetCRDTHeadList();
+    ASSERT_FALSE( joinerHeads.has_error() );
+    ASSERT_FALSE( publisherHeads.has_error() );
+    EXPECT_EQ( joinerHeads.value().first, publisherHeads.value().first );
+
+    // The documented bounded-dials bound (research Open Question 3,
+    // resolved per plan 01-04 Task 2): the ladder-expected count is the
+    // number of ladder releases inside the convergence window under the
+    // RAII-guarded flat 100 ms backoff override. This scenario's window:
+    // the initial fabricated-only dial (t0), the first failed-root retry
+    // at t0+5 s (FAILED_ROOT_RETRY_BASE_DELAY), and - because the live
+    // routes are injected after that first retry - at most one further
+    // release-then-redial in the convergence pass. The second ladder step
+    // (t0+15 s) never fires: the successful fetch clears the retry entry.
+    // The observed steady count is 2: the advisory reliability ordering
+    // (plan 01-02) demotes the fabricated peer - failures-only scores 0.0
+    // against the unknown live peers' 0.5 - so the convergence pass dials
+    // a live peer first and never reaches the dead one. The bound asserts
+    // 4 = initial + 2 ladder steps + 1 convergence-pass redial.
+    const auto deadDialsFinal = GlobaldbReliabilityTest::dialAttemptsOf( *joinerSyncer, deadPeer );
+    EXPECT_GE( deadDialsFinal, 2U );
+    EXPECT_LE( deadDialsFinal, 4U );
+
+    // Escalating, never resetting (the SC#2 real-swarm echo): backoff
+    // attempts grew across the window from the first-dial baseline and
+    // never dropped below the mid-window observation.
+    const auto deadBlacklistFinal = joinerSyncer->GetBlacklistSnapshot( deadPeer );
+    EXPECT_GT( deadBlacklistFinal.backoff_attempts, backoffAtFirstDial );
+    EXPECT_GE( deadBlacklistFinal.backoff_attempts, backoffAtFirstRetry );
+    EXPECT_GE( deadBlacklistFinal.failures, 2U );
+    EXPECT_FALSE( deadBlacklistFinal.ever_connected );
+
+    // The convergence was served by a live peer, never the fabricated one.
+    const auto livePeer = nodes->getNodes()[0].pubsub->GetHost()->getId();
+    const auto secondPeer = nodes->getNodes()[2].pubsub->GetHost()->getId();
+    const uint64_t liveServes = GlobaldbReliabilityTest::blocksServedOf( *joinerSyncer, livePeer ) +
+                                 GlobaldbReliabilityTest::blocksServedOf( *joinerSyncer, secondPeer );
+    EXPECT_GE( liveServes, 1U );
+    EXPECT_EQ( GlobaldbReliabilityTest::blocksServedOf( *joinerSyncer, deadPeer ), 0U );
 }
