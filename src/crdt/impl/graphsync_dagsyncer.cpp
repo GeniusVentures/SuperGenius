@@ -26,6 +26,77 @@ namespace
     // peer (120s x N). Expiring here fails the fetch; the datastore's failed-root
     // retry ladder reschedules it with backoff while the worker keeps serving.
     constexpr auto kTotalFetchTimeout = std::chrono::seconds( 20 );
+
+    /// Decayed reliability score over ONE consistent stats entry and a
+    /// FIXED now (the CR-04 single-snapshot core, shared by
+    /// GraphsyncDAGSyncer::ReliabilityScore and the getNode route sort so
+    /// the score semantics stay single-sourced): neutral-mid 0.5 for no
+    /// entry or all-zero counters, 0.0 failures-only, 1.0 serves-only,
+    /// else S'/(S'+F') over lazily decayed counters. The horizon and decay
+    /// floor arrive as parameters because the class constants are private
+    /// (a file-local helper is not a friend); every caller passes the same
+    /// class constants it reads, so the values stay single-sourced.
+    double decayedReliabilityScore(
+        const boost::optional<sgns::crdt::GraphsyncDAGSyncer::PeerReliabilityStats> &entry,
+        std::chrono::steady_clock::time_point                                        now,
+        std::chrono::duration<double>                                                horizon,
+        double                                                                       decay_floor )
+    {
+        if ( !entry )
+        {
+            // Neutral-mid: a peer with no history is unknown, not bad.
+            return 0.5;
+        }
+
+        // Lazy per-class decay (D-06): a counter's effective weight is its
+        // raw value times decay_floor^(elapsed/horizon) - fresh evidence
+        // weighs fully, horizon-old evidence ~1%. The serve and failure
+        // classes age on SEPARATE recency fields, so a serve never
+        // competes with a failure for one timestamp.
+        const auto decayedWeight = [&now, &horizon, decay_floor](
+            uint64_t                                         raw_count,
+            const std::chrono::steady_clock::time_point     &last_event )
+        {
+            if ( raw_count == 0 )
+            {
+                return 0.0;
+            }
+            const std::chrono::duration<double> elapsed = now - last_event;
+            // Steady clocks are monotonic; the clamp keeps a misfed clock
+            // from AMPLIFYING history through a negative exponent.
+            const double ratio = std::max( 0.0, elapsed.count() / horizon.count() );
+            return static_cast<double>( raw_count ) * std::pow( decay_floor, ratio );
+        };
+
+        const double decayed_serves   = decayedWeight( entry->blocks_served, entry->last_serve );
+        const double decayed_failures = decayedWeight( entry->dial_failures, entry->last_dial_failure );
+
+        const double total = decayed_serves + decayed_failures;
+        if ( total <= 0.0 )
+        {
+            // All-zero counters: neutral-mid, same as no history.
+            return 0.5;
+        }
+        return decayed_serves / total;
+    }
+
+    /// Snapshot-map form of the score: one lookup in an ALREADY-COPIED
+    /// PeerStatsSnapshot, then the shared core - the getNode sort's
+    /// per-candidate computation (no locks, no clock reads inside; the
+    /// CR-04 one-consistent-snapshot ordering).
+    double decayedScoreFromSnapshot( const sgns::crdt::GraphsyncDAGSyncer::PeerStatsSnapshot &snapshot,
+                                     sgns::crdt::GraphsyncDAGSyncer::PeerKey                  peer,
+                                     std::chrono::steady_clock::time_point                    now,
+                                     std::chrono::duration<double>                           horizon,
+                                     double                                                   decay_floor )
+    {
+        boost::optional<sgns::crdt::GraphsyncDAGSyncer::PeerReliabilityStats> entry;
+        if ( auto it = snapshot.find( peer ); it != snapshot.end() )
+        {
+            entry = it->second;
+        }
+        return decayedReliabilityScore( entry, now, horizon, decay_floor );
+    }
 }
 
 OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, GraphsyncDAGSyncer::Error, e )
@@ -297,15 +368,44 @@ namespace sgns::crdt
         auto route_keys = std::move( route_keys_result.value() );
 
         // Advisory reliability ordering of the LOCAL copy only; routing_
-        // itself keeps arrival order. stable_sort: equal scores keep
-        // arrival order (the deterministic tie-break); a peer with no
-        // history scores neutral-mid. The skip gates below run AFTER the
-        // sort, on the sorted order, and are unchanged - ordering changes
-        // which peer the budget reaches first, never whether any peer is
-        // reachable (REL-02, advisory-only).
-        std::stable_sort( route_keys.begin(),
-                          route_keys.end(),
-                          [this]( PeerKey a, PeerKey b ) { return ReliabilityScore( a ) > ReliabilityScore( b ); } );
+        // itself keeps arrival order. CR-04: the ordering is computed from
+        // ONE consistent snapshot - a single GetPeerStatsSnapshot() copy
+        // plus a single steady_now_() read - with each candidate's score
+        // built from that snapshot through the file-local helper, and
+        // stable_sort running on the retained (PeerKey, score) pairs with
+        // a pure value comparator (captures nothing, reads no clock,
+        // re-consults no map; the pre-CR-04 comparator re-read the
+        // mutable stats table and the injected clock per comparison,
+        // violating stable_sort's strict-weak-ordering precondition
+        // whenever the io thread's RecordPeerServed landed mid-sort).
+        // stable_sort: equal scores keep arrival order (the deterministic
+        // tie-break); a peer with no history scores neutral-mid. The skip
+        // gates below run AFTER the sort, on the sorted order, and are
+        // unchanged - ordering changes which peer the budget reaches
+        // first, never whether any peer is reachable (REL-02,
+        // advisory-only).
+        {
+            const auto stats_snapshot = GetPeerStatsSnapshot();
+            const auto score_now      = steady_now_();
+            std::vector<std::pair<PeerKey, double>> scored_routes;
+            scored_routes.reserve( route_keys.size() );
+            for ( const auto peer_key : route_keys )
+            {
+                scored_routes.emplace_back(
+                    peer_key,
+                    decayedScoreFromSnapshot( stats_snapshot, peer_key, score_now, kStatsIdleHorizon, kStatsDecayFloor ) );
+            }
+            std::stable_sort( scored_routes.begin(),
+                              scored_routes.end(),
+                              []( const std::pair<PeerKey, double> &a, const std::pair<PeerKey, double> &b )
+                              { return a.second > b.second; } );
+            route_keys.clear();
+            route_keys.reserve( scored_routes.size() );
+            for ( const auto &scored_route : scored_routes )
+            {
+                route_keys.push_back( scored_route.first );
+            }
+        }
 
         const auto fetch_deadline = std::chrono::steady_clock::now() + kTotalFetchTimeout;
 
@@ -1520,7 +1620,10 @@ namespace sgns::crdt
     {
         // Copy the entry (or its absence) under the stats mutex; every
         // arithmetic step below runs lock-free (T-01-07: no callbacks and
-        // no logging under the lock).
+        // no logging under the lock). The decay core is the file-local
+        // helper shared with the getNode route sort (CR-04: one consistent
+        // snapshot + one clock read per sort), so the score semantics stay
+        // single-sourced.
         boost::optional<PeerReliabilityStats> entry;
         {
             std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
@@ -1529,45 +1632,7 @@ namespace sgns::crdt
                 entry = it->second;
             }
         }
-
-        if ( !entry )
-        {
-            // Neutral-mid: a peer with no history is unknown, not bad.
-            return 0.5;
-        }
-
-        const auto                    now     = steady_now_();
-        const std::chrono::duration<double> horizon = kStatsIdleHorizon;
-
-        // Lazy per-class decay (D-06): a counter's effective weight is its
-        // raw value times kStatsDecayFloor^(elapsed/kStatsIdleHorizon) -
-        // fresh evidence weighs fully, horizon-old evidence ~1%. The serve
-        // and failure classes age on SEPARATE recency fields, so a serve
-        // never competes with a failure for one timestamp.
-        const auto decayedWeight = [&now, &horizon]( uint64_t                                         raw_count,
-                                                    const std::chrono::steady_clock::time_point &last_event )
-        {
-            if ( raw_count == 0 )
-            {
-                return 0.0;
-            }
-            const std::chrono::duration<double> elapsed = now - last_event;
-            // Steady clocks are monotonic; the clamp keeps a misfed clock
-            // from AMPLIFYING history through a negative exponent.
-            const double ratio = std::max( 0.0, elapsed.count() / horizon.count() );
-            return static_cast<double>( raw_count ) * std::pow( kStatsDecayFloor, ratio );
-        };
-
-        const double decayed_serves   = decayedWeight( entry->blocks_served, entry->last_serve );
-        const double decayed_failures = decayedWeight( entry->dial_failures, entry->last_dial_failure );
-
-        const double total = decayed_serves + decayed_failures;
-        if ( total <= 0.0 )
-        {
-            // All-zero counters: neutral-mid, same as no history.
-            return 0.5;
-        }
-        return decayed_serves / total;
+        return decayedReliabilityScore( entry, steady_now_(), kStatsIdleHorizon, kStatsDecayFloor );
     }
 
     void GraphsyncDAGSyncer::SweepStaleStats()
