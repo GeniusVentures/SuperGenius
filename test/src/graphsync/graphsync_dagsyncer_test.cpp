@@ -232,6 +232,11 @@ namespace sgns::crdt
 
         ManualClock clock_;
 
+        /// Injected-clock invocation count behind installCountingClock
+        /// (the CR-04 counting wrapper's counter; a fresh fixture per
+        /// TEST_F keeps it test-local).
+        std::atomic<uint64_t> clock_invocations_{ 0 };
+
         std::shared_ptr<sgns::ipfs_pubsub::GossipPubSub>         pubsub_;
         std::shared_ptr<ipfs_lite::ipfs::InMemoryDatastore>      datastore_;
         std::shared_ptr<FakeGraphsync>                           fake_graphsync_;
@@ -434,6 +439,54 @@ namespace sgns::crdt
                 return result.value();
             }
             return {};
+        }
+
+        /// Counting-clock install (plan 01-05, CR-04): reassigns the
+        /// dagsyncer's private steady_now_ member with a wrapper that
+        /// delegates to the ManualClock while counting invocations, so
+        /// the injected clock's read count is observable around one
+        /// getNode; a fresh fixture per TEST_F means no cross-test
+        /// pollution.
+        void installCountingClock()
+        {
+            dag_syncer_->steady_now_ = [this]()
+            {
+                clock_invocations_.fetch_add( 1, std::memory_order_relaxed );
+                return clock_.now();
+            };
+        }
+
+        /// Reinstalls the plain ManualClock (the counting wrapper is a
+        /// single-section instrument).
+        void reinstallPlainClock()
+        {
+            dag_syncer_->steady_now_ = clock_.toFn();
+        }
+
+        void resetClockInvocations()
+        {
+            clock_invocations_.store( 0, std::memory_order_relaxed );
+        }
+
+        uint64_t clockInvocations() const
+        {
+            return clock_invocations_.load( std::memory_order_relaxed );
+        }
+
+        /// Forwards a serve event for @p key through the private
+        /// RecordPeerServed - the concurrent-mutation hammer's primitive
+        /// (stats-table mutation from a non-getNode thread).
+        void hammerServe( GraphsyncDAGSyncer::PeerKey key ) const
+        {
+            dag_syncer_->RecordPeerServed( key );
+        }
+
+        /// Registry-key lookup for a PeerId (private FindPeerKey through
+        /// the test friendship) - the hammer targets a registry key.
+        boost::optional<GraphsyncDAGSyncer::PeerKey> peerKeyFor(
+            const GraphsyncDAGSyncer::PeerId &peer ) const
+        {
+            return dag_syncer_->FindPeerKey( peer );
         }
         ///@}
     };
@@ -1635,6 +1688,222 @@ namespace sgns::crdt
         EXPECT_EQ( order.at( 1 ).toBase58(), peer_unknown.toBase58() )
             << "the unknown peer must rank second (neutral-mid)";
         EXPECT_EQ( order.at( 2 ).toBase58(), peer_bad.toBase58() ) << "known-bad peer must be requested last";
+    }
+
+    // CR-04 (01-VERIFICATION.md gap 4): the route sort must consume ONE
+    // consistent snapshot - a single GetPeerStatsSnapshot() copy plus a
+    // single injected-clock read, scores computed from the retained
+    // values, stable_sort over pure pair values. Section 1 pins the count
+    // with a counting clock (the pre-fix comparator read the clock once
+    // per ReliabilityScore call, at least 2 x (candidates - 1) times);
+    // section 2 mutates a candidate's stats from a hammer thread DURING
+    // route selection and asserts a valid order (a consistent snapshot
+    // cannot produce an inconsistent comparator), then re-runs the same
+    // scenario unhammered on FRESH peers and a FRESH target CID for the
+    // deterministic [A, B, C] order.
+    TEST_F( GraphsyncDAGSyncerTest, OrderingSortConsumesSingleSnapshot )
+    {
+        BlacklistBackoffGuard backoff_guard( 100 );
+
+        // ---- Section 1: one clock read per sort (the deterministic RED) ----
+        const auto peer_bad      = makePeerId( 0x24 );
+        const auto peer_unknown1 = makePeerId( 0x25 );
+        const auto peer_unknown2 = makePeerId( 0x26 );
+        const auto peer_unknown3 = makePeerId( 0x27 );
+        const auto peer_good     = makePeerId( 0x28 );
+
+        // Seeding on distinct vehicle CIDs (the fixture's scenario
+        // helpers): one proven-good peer (serve cycle), one known-bad peer
+        // (connection-failure cycle), three no-history peers. The frozen
+        // ManualClock keeps every event's recency at the same instant, so
+        // the ranking is exactly [1.0, 0.5, 0.5, 0.5, 0.0].
+        ASSERT_TRUE(
+            failConnectionFromPeer( makeLeafNode( "ss1-bad-payload" ), peer_bad, 4421 ).has_failure() );
+        ASSERT_TRUE(
+            serveBlockFromPeer( makeLeafNode( "ss1-good-payload" ), peer_good, 4422 ).has_value() );
+
+        // Arrival order [unknown1, bad, unknown2, good, unknown3].
+        const auto node_s1 = makeLeafNode( "ss1-target-payload" );
+        const auto cid_s1  = node_s1->getCID();
+        dag_syncer_->AddRoute( cid_s1, peer_unknown1, makeAddresses( 4423 ) );
+        dag_syncer_->AddRoute( cid_s1, peer_bad, makeAddresses( 4424 ) );
+        dag_syncer_->AddRoute( cid_s1, peer_unknown2, makeAddresses( 4425 ) );
+        dag_syncer_->AddRoute( cid_s1, peer_good, makeAddresses( 4426 ) );
+        dag_syncer_->AddRoute( cid_s1, peer_unknown3, makeAddresses( 4427 ) );
+
+        // The counting clock goes in AFTER seeding (the seeds' serve /
+        // dial-failure events legitimately read the clock), with the
+        // counter reset around the measured getNode.
+        installCountingClock();
+        resetClockInvocations();
+
+        std::atomic<bool>       done{ false };
+        boost::optional<NodeResult> result;
+        {
+            ThreadJoinGuard guard( std::thread( [&]() { result = dag_syncer_->getNode( cid_s1 ); done = true; } ) );
+            for ( size_t request_index = 0; request_index < 5; ++request_index )
+            {
+                ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_s1 ) >= request_index + 1; },
+                                        std::chrono::milliseconds( 5000 ) ) )
+                    << "counting-clock walk: candidate " << request_index << " never requested";
+                // Non-blacklisting terminal (the OrderingPrefersProvenPeer
+                // driver idiom): RS_TIMEOUT records a CID-specific failure
+                // only - no BlackListPeer, no RecordPeerDialFailure - so
+                // the sort's clock read is the ONLY injected-clock
+                // invocation inside getNode.
+                fake_graphsync_->failRequest( cid_s1, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+            }
+            ASSERT_TRUE( waitUntil( [&]() { return done.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                << "counting-clock walk never exhausted the candidates";
+        }
+        ASSERT_TRUE( result.has_value() && result.value().has_failure() );
+
+        // The injected clock was invoked EXACTLY once - the sort's
+        // snapshot read. The pre-CR-04 comparator read it once per
+        // ReliabilityScore call (at least 2 x (5-1) times for five
+        // candidates).
+        EXPECT_EQ( clockInvocations(), 1 )
+            << "the route sort re-read the injected clock (per-comparison reads, CR-04)";
+
+        const auto order = requestPeersFor( cid_s1 );
+        ASSERT_EQ( order.size(), 5 );
+        EXPECT_EQ( order.at( 0 ).toBase58(), peer_good.toBase58() ) << "proven-good peer must be requested first";
+        EXPECT_EQ( order.at( 1 ).toBase58(), peer_unknown1.toBase58() )
+            << "equal-score ties must keep arrival order (first unknown)";
+        EXPECT_EQ( order.at( 2 ).toBase58(), peer_unknown2.toBase58() )
+            << "equal-score ties must keep arrival order (second unknown)";
+        EXPECT_EQ( order.at( 3 ).toBase58(), peer_unknown3.toBase58() )
+            << "equal-score ties must keep arrival order (third unknown)";
+        EXPECT_EQ( order.at( 4 ).toBase58(), peer_bad.toBase58() ) << "known-bad peer must be requested last";
+
+        // ---- Section 2: concurrent mutation (the semantic guard) ----
+        // Plain ManualClock again: the counting wrapper is section 1's
+        // instrument only.
+        reinstallPlainClock();
+
+        // Candidates: A (2 serves + 1 failure -> 2/3), B (no history -
+        // hammered mid-walk), C (1 failure -> 0.0, cannot rise under any
+        // mutation).
+        const auto peer_a = makePeerId( 0x29 );
+        const auto peer_b = makePeerId( 0x2A );
+        const auto peer_c = makePeerId( 0x2B );
+
+        ASSERT_TRUE( serveBlockFromPeer( makeLeafNode( "ss2-a-serve-1" ), peer_a, 4431 ).has_value() );
+        ASSERT_TRUE( serveBlockFromPeer( makeLeafNode( "ss2-a-serve-2" ), peer_a, 4432 ).has_value() );
+        ASSERT_TRUE( failConnectionFromPeer( makeLeafNode( "ss2-a-fail" ), peer_a, 4433 ).has_failure() );
+        ASSERT_TRUE( failConnectionFromPeer( makeLeafNode( "ss2-c-fail" ), peer_c, 4434 ).has_failure() );
+
+        const auto node_s2 = makeLeafNode( "ss2-target-payload" );
+        const auto cid_s2  = node_s2->getCID();
+        dag_syncer_->AddRoute( cid_s2, peer_a, makeAddresses( 4435 ) );
+        dag_syncer_->AddRoute( cid_s2, peer_b, makeAddresses( 4436 ) );
+        dag_syncer_->AddRoute( cid_s2, peer_c, makeAddresses( 4437 ) );
+
+        // The mutation hammer: serve events for B's registry key land on a
+        // background thread while the walk runs (B's score crossing 0.5
+        // mid-walk must never reorder a pair inconsistently - one snapshot
+        // cannot).
+        const auto b_key = peerKeyFor( peer_b );
+        ASSERT_TRUE( b_key.has_value() ) << "the hammered peer was never registered";
+        std::atomic<bool> stop_hammer{ false };
+        {
+            // Deadline-bounded so an ASSERT failure in the walk below
+            // still joins cleanly (the guard fires).
+            ThreadJoinGuard hammer_guard( std::thread( [&]()
+            {
+                const auto hammer_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 10 );
+                while ( !stop_hammer.load() && std::chrono::steady_clock::now() < hammer_deadline )
+                {
+                    hammerServe( *b_key );
+                    // Paced only to bound the debug-log volume; the ~1 kHz
+                    // cadence still lands hundreds of serve events inside
+                    // the walk.
+                    std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+                }
+            } ) );
+
+            std::atomic<bool>       done2{ false };
+            boost::optional<NodeResult> result2;
+            {
+                ThreadJoinGuard guard2(
+                    std::thread( [&]() { result2 = dag_syncer_->getNode( cid_s2 ); done2 = true; } ) );
+                for ( size_t request_index = 0; request_index < 3; ++request_index )
+                {
+                    ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_s2 ) >= request_index + 1; },
+                                            std::chrono::milliseconds( 5000 ) ) )
+                        << "mutation walk: candidate " << request_index << " never requested";
+                    fake_graphsync_->failRequest( cid_s2, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+                }
+                ASSERT_TRUE( waitUntil( [&]() { return done2.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                    << "mutation walk never exhausted the candidates";
+            }
+            ASSERT_TRUE( result2.has_value() && result2.value().has_failure() );
+
+            // Join the hammer BEFORE asserting (the sorted order must be
+            // final).
+            stop_hammer.store( true );
+        }
+
+        const auto order2 = requestPeersFor( cid_s2 );
+        ASSERT_EQ( order2.size(), 3 )
+            << "the concurrent-mutation walk must request every candidate exactly once";
+        for ( const auto &requested : order2 )
+        {
+            const auto base58 = requested.toBase58();
+            EXPECT_TRUE( base58 == peer_a.toBase58() || base58 == peer_b.toBase58()
+                         || base58 == peer_c.toBase58() )
+                << "a peer outside the candidate set was requested";
+        }
+        // C's score cannot rise under any mutation (failures-only): the
+        // first-requested peer is A or B, never C.
+        EXPECT_NE( order2.at( 0 ).toBase58(), peer_c.toBase58() )
+            << "the failures-only peer was requested first under concurrent mutation";
+
+        // ---- Re-run without the hammer: the deterministic order ----
+        // FRESH peers and a FRESH target CID: on reused state the
+        // hammer-mutated B sorts first (score 1.0), and the section-2
+        // target CID's candidates sit in the 4 s CID_FAILURE_SUPPRESSION
+        // window their RS_TIMEOUT walk failures armed.
+        const auto peer_a2 = makePeerId( 0x2C );
+        const auto peer_b2 = makePeerId( 0x2D );
+        const auto peer_c2 = makePeerId( 0x2E );
+
+        ASSERT_TRUE( serveBlockFromPeer( makeLeafNode( "ss2b-a-serve-1" ), peer_a2, 4441 ).has_value() );
+        ASSERT_TRUE( serveBlockFromPeer( makeLeafNode( "ss2b-a-serve-2" ), peer_a2, 4442 ).has_value() );
+        ASSERT_TRUE( failConnectionFromPeer( makeLeafNode( "ss2b-a-fail" ), peer_a2, 4443 ).has_failure() );
+        ASSERT_TRUE( failConnectionFromPeer( makeLeafNode( "ss2b-c-fail" ), peer_c2, 4444 ).has_failure() );
+
+        const auto node_s2b = makeLeafNode( "ss2b-target-payload" );
+        const auto cid_s2b  = node_s2b->getCID();
+        dag_syncer_->AddRoute( cid_s2b, peer_a2, makeAddresses( 4445 ) );
+        dag_syncer_->AddRoute( cid_s2b, peer_b2, makeAddresses( 4446 ) );
+        dag_syncer_->AddRoute( cid_s2b, peer_c2, makeAddresses( 4447 ) );
+
+        std::atomic<bool>       done3{ false };
+        boost::optional<NodeResult> result3;
+        {
+            ThreadJoinGuard guard3(
+                std::thread( [&]() { result3 = dag_syncer_->getNode( cid_s2b ); done3 = true; } ) );
+            for ( size_t request_index = 0; request_index < 3; ++request_index )
+            {
+                ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_s2b ) >= request_index + 1; },
+                                        std::chrono::milliseconds( 5000 ) ) )
+                    << "no-mutation re-run: candidate " << request_index << " never requested";
+                fake_graphsync_->failRequest( cid_s2b, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+            }
+            ASSERT_TRUE( waitUntil( [&]() { return done3.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                << "no-mutation re-run never exhausted the candidates";
+        }
+        ASSERT_TRUE( result3.has_value() && result3.value().has_failure() );
+
+        const auto order3 = requestPeersFor( cid_s2b );
+        ASSERT_EQ( order3.size(), 3 );
+        EXPECT_EQ( order3.at( 0 ).toBase58(), peer_a2.toBase58() )
+            << "no-mutation re-run: A (2 serves vs 1 failure) must lead";
+        EXPECT_EQ( order3.at( 1 ).toBase58(), peer_b2.toBase58() )
+            << "no-mutation re-run: neutral-mid B must rank second";
+        EXPECT_EQ( order3.at( 2 ).toBase58(), peer_c2.toBase58() )
+            << "no-mutation re-run: failures-only C must rank last";
     }
 
     // SC#4 cross-layer timing invariant: the CID-suppression window (4 s)
