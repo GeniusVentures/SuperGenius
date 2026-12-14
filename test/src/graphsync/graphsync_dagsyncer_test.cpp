@@ -415,6 +415,19 @@ namespace sgns::crdt
         {
             return CrdtDatastore::FAILED_ROOT_RETRY_BASE_DELAY;
         }
+
+        /// Route-list observation (private GetRouteKeys through the test
+        /// friendship): the registry keys in @p cid's route list, in
+        /// stored order; empty when no route entry exists.
+        std::vector<GraphsyncDAGSyncer::PeerKey> routeKeysFor( const CID &cid ) const
+        {
+            auto result = dag_syncer_->GetRouteKeys( cid );
+            if ( result.has_value() )
+            {
+                return result.value();
+            }
+            return {};
+        }
         ///@}
     };
 
@@ -1139,6 +1152,151 @@ namespace sgns::crdt
         const auto retry_snapshot = dag_syncer_->GetBlacklistSnapshot( retry_peer );
         EXPECT_EQ( retry_snapshot.failures, 0 );
         EXPECT_FALSE( retry_snapshot.ever_connected );
+    }
+
+    // CR-01 (01-VERIFICATION.md gap 1): the recovery-path single-admission
+    // regression. The getNode admission gate renews a flat-backoff
+    // blacklist entry on expiry and admits the retry; the block then lands
+    // INSIDE that renewed window - exactly the window the old
+    // callback-side second admission gate dropped the whole credit
+    // transition in. The armed attribution entry IS the admission proof
+    // (it was armed only after the peer-selection gate passed), so the
+    // callback must run the FULL success transition - credit,
+    // CID-failure clear, serve count, child routes, generation-matched
+    // teardown - with no second admission check, and the loop-side
+    // COMPLETED branch's armed-lookup miss keeps blocks_served exactly 1.
+    // Zero sleep_for in the scenario: the delivery fires the instant the
+    // request log observes the admitted request (the yield()-paced retry
+    // loop and the deadline bound keep the fetcher tame without sleeps).
+    TEST_F( GraphsyncDAGSyncerTest, RecoveryRetryDeliveryCreditsChildRoutes )
+    {
+        std::shared_ptr<ipfs_lite::ipld::IPLDNode> child_a, child_b;
+        const auto parent = makeNodeWithLinks( child_a, child_b );
+        const auto cid     = parent->getCID();
+        const auto link_a  = child_a->getCID();
+        const auto link_b  = child_b->getCID();
+
+        // The SOLE route for the parent CID: the serving peer P (registry
+        // key 0 - the only peer this fixture registers).
+        const auto serving_peer = makePeerId( 0x5C );
+        const GraphsyncDAGSyncer::PeerKey serving_key = 0;
+        dag_syncer_->AddRoute( cid, serving_peer, makeAddresses( 4420 ) );
+
+        // One blacklist event under the flat 100 ms override: every fetcher
+        // attempt before the window expires fails fast with
+        // ALL_ROUTES_EXHAUSTED (the admission gate skips P); the first
+        // attempt AFTER expiry renews the window (backoff_attempts++ /
+        // timestamp=now) and ADMITS the retry - the CR-01 defect window is
+        // the delivery landing inside that renewed admission.
+        BlacklistBackoffGuard backoff_guard( 100 );
+        dag_syncer_->AddToBlackList( serving_peer );
+
+        std::atomic<bool>       fetch_success{ false };
+        boost::optional<NodeResult> fetch_result;
+        {
+            // Deadline-bounded spin: a broken admission can never pin the
+            // join when the driver below asserts out.
+            const auto spin_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 10 );
+            ThreadJoinGuard fetcher_guard( std::thread( [&]()
+            {
+                while ( !fetch_success.load() && std::chrono::steady_clock::now() < spin_deadline )
+                {
+                    auto attempt = dag_syncer_->getNode( cid );
+                    if ( attempt.has_value() )
+                    {
+                        fetch_result = attempt;
+                        fetch_success.store( true );
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            } ) );
+
+            // The admitting getNode renewed the window and issued the
+            // request - observed the moment it lands in the log.
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "retry loop never admitted the fetch (blacklist never expired under the flat override)";
+
+            // IMMEDIATE delivery, no pacing sleep: the block lands inside
+            // the renewed admission window - the defect window itself.
+            fake_graphsync_->deliverBlock( cid, parent->serialize() );
+            fake_graphsync_->completeRequest( cid );
+
+            ASSERT_TRUE( waitUntil( [&]() { return fetch_success.load(); },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "admitted fetch never completed";
+        }
+        ASSERT_TRUE( fetch_result.has_value() && fetch_result.value().has_value() )
+            << "the recovery fetch must return the parent node";
+        EXPECT_EQ( fetch_result.value().value()->getCID().toString().value(), cid.toString().value() );
+
+        // The full success transition ran on the serving peer: the
+        // callback credited and tore down, so the loop-side COMPLETED
+        // branch's armed lookup missed - blocks_served EXACTLY 1 - and
+        // only the admitting attempt dialed (the pre-admission skips
+        // never reached dial bookkeeping).
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 1 );
+        EXPECT_EQ( stats.at( serving_key ).blocks_served, 1 )
+            << "serve credit lost or double-counted on the recovery path";
+        EXPECT_EQ( stats.at( serving_key ).dial_attempts, 1 ) << "a skipped pre-admission attempt dialed";
+
+        // RecordSuccessfulConnection ran: failures cleared, ever_connected
+        // flipped - the renewed admission and the recovered credit
+        // coexist (ATTR-01's adjacent-but-separate structures).
+        const auto blacklist = dag_syncer_->GetBlacklistSnapshot( serving_peer );
+        EXPECT_EQ( blacklist.failures, 0 ) << "the recovery credit did not clear the failure";
+        EXPECT_TRUE( blacklist.ever_connected ) << "the recovery credit did not flip ever_connected";
+
+        // ATTR-03: EVERY link CID's route list gained the serving peer -
+        // the callback is the sole full-transition site (the loop-side
+        // COMPLETED recovery has no child AddRoute).
+        for ( const auto &link_cid : { link_a, link_b } )
+        {
+            const auto link_routes = routeKeysFor( link_cid );
+            ASSERT_FALSE( link_routes.empty() )
+                << "link CID has no route - child AddRoute was skipped on the recovery path";
+            EXPECT_TRUE( std::find( link_routes.begin(), link_routes.end(), serving_key )
+                         != link_routes.end() )
+                << "link CID's route list does not contain the serving peer";
+        }
+
+        // Child-route fetchability (the ChildRoutesTargetServingPeer
+        // shape): each link fetch issues its request to the serving peer.
+        for ( const auto &link_cid : { link_a, link_b } )
+        {
+            std::atomic<bool>       link_done{ false };
+            boost::optional<NodeResult> link_result;
+            {
+                ThreadJoinGuard link_guard( std::thread( [&]()
+                                                         {
+                                                             link_result = dag_syncer_->getNode( link_cid );
+                                                             link_done   = true;
+                                                         } ) );
+                ASSERT_TRUE( waitUntil(
+                    [&]() { return !fake_graphsync_->requestLog().empty()
+                                    && fake_graphsync_->requestLog().back().second == link_cid; },
+                    std::chrono::milliseconds( 5000 ) ) )
+                    << "link fetch never issued a request - no route for the link CID";
+                EXPECT_EQ( fake_graphsync_->requestLog().back().first.toBase58(), serving_peer.toBase58() )
+                    << "link fetch went to a peer other than the serving peer";
+                const auto link_payload = ( link_cid == link_a ) ? child_a->serialize() : child_b->serialize();
+                fake_graphsync_->deliverBlock( link_cid, link_payload );
+                fake_graphsync_->completeRequest( link_cid );
+                ASSERT_TRUE( waitUntil( [&]() { return link_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+            }
+            ASSERT_TRUE( link_result.has_value() && link_result.value().has_value() );
+        }
+
+        // The child fetches never left the serving route.
+        for ( const auto &request : fake_graphsync_->requestLog() )
+        {
+            if ( request.second == link_a || request.second == link_b )
+            {
+                EXPECT_EQ( request.first.toBase58(), serving_peer.toBase58() );
+            }
+        }
     }
 
     // REL-01 (SC#3, P4): routes are discovery, not serving capability - the
