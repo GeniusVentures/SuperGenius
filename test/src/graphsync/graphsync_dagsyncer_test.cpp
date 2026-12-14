@@ -382,6 +382,25 @@ namespace sgns::crdt
                 << "the seeded serve fetch must return its block";
         }
         ///@}
+
+        /// @name Private-surface accessors (test friendship)
+        /// The gtest TEST_F body is a DERIVED class, which does not inherit
+        /// friendship - so every private-member touch goes through a
+        /// fixture member (the class the production headers befriend).
+        ///@{
+        /// The stats idle retention horizon (private constant).
+        std::chrono::minutes statsIdleHorizon() const
+        {
+            return GraphsyncDAGSyncer::kStatsIdleHorizon;
+        }
+
+        /// Seeds an all-zero stats entry directly (no public surface
+        /// creates one; the read purity is what the neutral-mid case pins).
+        void seedZeroEntryStats( GraphsyncDAGSyncer::PeerKey key )
+        {
+            dag_syncer_->peer_stats_[key] = GraphsyncDAGSyncer::PeerReliabilityStats{};
+        }
+        ///@}
     };
 
     // Tracer (plan 01-01 Task 1): armed request -> served block -> credit on
@@ -1215,7 +1234,7 @@ namespace sgns::crdt
         // weight shrinks, the serve's accumulates.
         double       previous_score = 0.5;
         size_t       strict_rises   = 0;
-        const auto   quarter        = GraphsyncDAGSyncer::kStatsIdleHorizon / 4;
+        const auto   quarter        = statsIdleHorizon() / 4;
         for ( int step = 1; step <= 5; ++step )
         {
             clock_.advance( quarter );
@@ -1249,13 +1268,13 @@ namespace sgns::crdt
         ASSERT_EQ( dag_syncer_->GetPeerStatsSnapshot().size(), 2 );
 
         // Advance 2/3 of the horizon (30 min: inside), refresh Y's entry.
-        clock_.advance( GraphsyncDAGSyncer::kStatsIdleHorizon * 2 / 3 );
+        clock_.advance( statsIdleHorizon() * 2 / 3 );
         ASSERT_TRUE(
             serveBlockFromPeer( makeLeafNode( "idle-y-refresh-payload" ), peer_y, 4483 ).has_value() );
 
         // Another 30 min: X is now idle 60 min (past the 45 min horizon),
         // Y's refresh is 30 min old (inside it).
-        clock_.advance( GraphsyncDAGSyncer::kStatsIdleHorizon * 2 / 3 );
+        clock_.advance( statsIdleHorizon() * 2 / 3 );
         dag_syncer_->SweepStaleStats();
 
         const auto stats = dag_syncer_->GetPeerStatsSnapshot();
@@ -1296,7 +1315,7 @@ namespace sgns::crdt
         // All-zero counters: also neutral-mid. No public surface creates
         // an all-zero entry, so seed one directly through the test
         // friendship - the read purity is what this case pins.
-        dag_syncer_->peer_stats_[999] = GraphsyncDAGSyncer::PeerReliabilityStats{};
+        seedZeroEntryStats( 999 );
         EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 999 ), 0.5 );
 
         // Failures-only (registry key 0): exactly 0.0 - below every unknown.

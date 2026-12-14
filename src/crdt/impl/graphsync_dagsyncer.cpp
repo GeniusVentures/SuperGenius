@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 
 namespace
@@ -1403,6 +1404,91 @@ namespace sgns::crdt
     {
         std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
         return peer_stats_;
+    }
+
+    double GraphsyncDAGSyncer::ReliabilityScore( PeerKey peer ) const
+    {
+        // Copy the entry (or its absence) under the stats mutex; every
+        // arithmetic step below runs lock-free (T-01-07: no callbacks and
+        // no logging under the lock).
+        boost::optional<PeerReliabilityStats> entry;
+        {
+            std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+            if ( auto it = peer_stats_.find( peer ); it != peer_stats_.end() )
+            {
+                entry = it->second;
+            }
+        }
+
+        if ( !entry )
+        {
+            // Neutral-mid: a peer with no history is unknown, not bad.
+            return 0.5;
+        }
+
+        const auto                    now     = steady_now_();
+        const std::chrono::duration<double> horizon = kStatsIdleHorizon;
+
+        // Lazy per-class decay (D-06): a counter's effective weight is its
+        // raw value times kStatsDecayFloor^(elapsed/kStatsIdleHorizon) -
+        // fresh evidence weighs fully, horizon-old evidence ~1%. The serve
+        // and failure classes age on SEPARATE recency fields, so a serve
+        // never competes with a failure for one timestamp.
+        const auto decayedWeight = [&now, &horizon]( uint64_t                                         raw_count,
+                                                    const std::chrono::steady_clock::time_point &last_event )
+        {
+            if ( raw_count == 0 )
+            {
+                return 0.0;
+            }
+            const std::chrono::duration<double> elapsed = now - last_event;
+            // Steady clocks are monotonic; the clamp keeps a misfed clock
+            // from AMPLIFYING history through a negative exponent.
+            const double ratio = std::max( 0.0, elapsed.count() / horizon.count() );
+            return static_cast<double>( raw_count ) * std::pow( kStatsDecayFloor, ratio );
+        };
+
+        const double decayed_serves   = decayedWeight( entry->blocks_served, entry->last_serve );
+        const double decayed_failures = decayedWeight( entry->dial_failures, entry->last_dial_failure );
+
+        const double total = decayed_serves + decayed_failures;
+        if ( total <= 0.0 )
+        {
+            // All-zero counters: neutral-mid, same as no history.
+            return 0.5;
+        }
+        return decayed_serves / total;
+    }
+
+    void GraphsyncDAGSyncer::SweepStaleStats()
+    {
+        const auto now    = steady_now_();
+        size_t     erased = 0;
+        {
+            std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+            for ( auto it = peer_stats_.begin(); it != peer_stats_.end(); )
+            {
+                // An entry is idle when its most recent verified event of
+                // either class is older than the retention horizon.
+                const auto last_activity = std::max( it->second.last_serve, it->second.last_dial_failure );
+                if ( now - last_activity > kStatsIdleHorizon )
+                {
+                    it = peer_stats_.erase( it );
+                    ++erased;
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        // Logging outside the lock (the leaf-helper convention).
+        if ( erased > 0 )
+        {
+            logger_->debug( "Peer stats: idle-retention sweep dropped {} entries (horizon {} min)",
+                            erased,
+                            std::chrono::duration_cast<std::chrono::minutes>( kStatsIdleHorizon ).count() );
+        }
     }
 
     GraphsyncDAGSyncer::BlacklistSnapshot GraphsyncDAGSyncer::GetBlacklistSnapshot( const PeerId &peer ) const

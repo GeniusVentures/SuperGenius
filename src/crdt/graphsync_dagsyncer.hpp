@@ -286,6 +286,38 @@ namespace sgns::crdt
          */
         SkipReasonCounters GetSkipReasonCounters() const;
 
+        /**
+         * @brief Decayed reliability score for one registry peer (REL-01).
+         * @param peer registry key of the peer to score.
+         * @return S'/(S'+F') over lazily decayed counters, where each
+         *         class's counter decays toward ~1% of its raw value
+         *         across kStatsIdleHorizon since that class's last event;
+         *         exactly 0.5 for a peer with no entry or all-zero
+         *         counters (neutral-mid: above known-bad, below
+         *         proven-good), 0.0 for a failures-only peer, 1.0 for a
+         *         serves-only peer.
+         * @note Reads are pure - no entry is created by a score read and
+         *       no counter or timestamp is mutated. Decay is computed
+         *       from raw counters plus timestamps at read time through
+         *       the injected clock (D-06: NO background decay timer), so
+         *       scores are fully deterministic under a scripted clock.
+         *       The mutex is held only to copy the entry; all arithmetic
+         *       runs outside the lock.
+         */
+        double ReliabilityScore( PeerKey peer ) const;
+
+        /**
+         * @brief Drop stats entries idle beyond kStatsIdleHorizon (D-04).
+         * @note Stats-only idle retention bounding the stats table:
+         *       routing_ and peer_registry_ are untouched (the registry
+         *       stays stable/append-only). Lazy eviction riding read-time
+         *       cleanup or a periodic rollup cadence - NEVER a dedicated
+         *       background timer (D-06). An entry's most recent verified
+         *       event of either class (last_serve / last_dial_failure)
+         *       defines its idle age.
+         */
+        void SweepStaleStats();
+
         void                  InitCIDBlock( const CID &cid ) override;
         bool                  IsCIDInCache( const CID &cid ) const override;
         outcome::result<void> DeleteCIDBlock( const CID &cid ) override;
@@ -293,11 +325,33 @@ namespace sgns::crdt
         void Stop() override;
 
     private:
+        /// Logic-level unit suite (test/src/graphsync) reads the stats
+        /// timing constants and seeds the all-zero-entry neutral-mid case
+        /// (no public surface creates one); everything else drives through
+        /// the public seam.
+        friend class GraphsyncDAGSyncerTest;
+
         // Per-(peer, CID) re-request suppression. Must stay below CrdtDatastore's
         // failed-root retry cadence (5s base doubling to a 60s cap), or local
         // retries against a sole route no-op: at 30s the first two retries (t+5s,
         // t+15s) deterministically skip the only route and burn their budget.
         static constexpr std::chrono::seconds CID_FAILURE_SUPPRESSION{ 4 };
+
+        // Stats-only idle retention horizon (D-04/D-05): a stats entry with
+        // no verified event for this long is dropped by SweepStaleStats so
+        // the table stays bounded (no second unbounded structure - routing_
+        // and peer_registry_ are never swept). 45 min is the midpoint of the
+        // ladder-aligned 30-60 min window and sits ABOVE the never-connected
+        // 30-min blacklist cap, so a peer silent for 30 min still holds
+        // evidence; a peer silent past the horizon re-enters as neutral-mid
+        // (semantically consistent with the ladder cap).
+        static constexpr std::chrono::minutes kStatsIdleHorizon{ 45 };
+
+        // Lazy decay floor (D-05/D-06): a counter's effective weight decays
+        // to ~1% of its raw value across one idle horizon (the gossipsub
+        // DecayToZero analog) - recent evidence dominates and stale evidence
+        // fades, all computed on read (no background timer).
+        static constexpr double kStatsDecayFloor = 0.01;
 
         outcome::result<ipfs_lite::ipfs::graphsync::Subscription> RequestNode(
             const PeerId                              &peer,
