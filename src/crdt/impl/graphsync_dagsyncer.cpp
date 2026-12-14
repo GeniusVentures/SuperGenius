@@ -263,6 +263,17 @@ namespace sgns::crdt
 
         BOOST_OUTCOME_TRY( auto route_keys, GetRouteKeys( cid ) );
 
+        // Advisory reliability ordering of the LOCAL copy only; routing_
+        // itself keeps arrival order. stable_sort: equal scores keep
+        // arrival order (the deterministic tie-break); a peer with no
+        // history scores neutral-mid. The skip gates below run AFTER the
+        // sort, on the sorted order, and are unchanged - ordering changes
+        // which peer the budget reaches first, never whether any peer is
+        // reachable (REL-02, advisory-only).
+        std::stable_sort( route_keys.begin(),
+                          route_keys.end(),
+                          [this]( PeerKey a, PeerKey b ) { return ReliabilityScore( a ) > ReliabilityScore( b ); } );
+
         const auto fetch_deadline = std::chrono::steady_clock::now() + kTotalFetchTimeout;
 
         for ( const auto peer_key : route_keys )
