@@ -48,6 +48,8 @@ OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, GraphsyncDAGSyncer::Error, e )
             return "The host member is null";
         case sgns::crdt::GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED:
             return "A request for this CID is already in flight (the peer was not tried)";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::ALL_ROUTES_EXHAUSTED:
+            return "All routes to the CID were exhausted (every candidate was skipped or failed)";
     }
     return "Unknown error";
 }
@@ -261,7 +263,21 @@ namespace sgns::crdt
             return node;
         }
 
-        BOOST_OUTCOME_TRY( auto route_keys, GetRouteKeys( cid ) );
+        // OBS-02: distinguish the two no-usable-candidate terminals at the
+        // job level. GetRouteKeys fails ONLY when no route entry existed at
+        // all (routing_.find miss or an empty list) - keep ROUTE_NOT_FOUND
+        // for that case and count it, so "nobody ever advertised this CID"
+        // stays distinct from "providers existed but every one was skipped
+        // or failed" (the ALL_ROUTES_EXHAUSTED terminal below).
+        auto route_keys_result = GetRouteKeys( cid );
+        if ( route_keys_result.has_error() )
+        {
+            RecordNoRoute();
+            logger_->error( "Fetch for CID {} failed: no route entry existed (nobody advertised it)",
+                            cid.toString().value() );
+            return outcome::failure( Error::ROUTE_NOT_FOUND );
+        }
+        auto route_keys = std::move( route_keys_result.value() );
 
         // Advisory reliability ordering of the LOCAL copy only; routing_
         // itself keeps arrival order. stable_sort: equal scores keep
@@ -280,6 +296,7 @@ namespace sgns::crdt
         {
             if ( std::chrono::steady_clock::now() >= fetch_deadline )
             {
+                RecordBudgetExhausted();
                 logger_->error( "Fetch for CID {} abandoned: total budget of {}s exhausted across route peers",
                                 cid.toString().value(),
                                 std::chrono::duration_cast<std::chrono::seconds>( kTotalFetchTimeout ).count() );
@@ -292,12 +309,14 @@ namespace sgns::crdt
 
             if ( IsOnBlackList( peerID ) )
             {
+                RecordSkippedBlacklist();
                 logger_->debug( "Skipping blacklisted peer {} for CID {}", peerID.toBase58(), cid.toString().value() );
                 continue;
             }
 
             if ( HasRecentCIDFailure( peerID, cid ) )
             {
+                RecordSkippedCidSuppression();
                 logger_->debug( "Skipping peer {} for CID {} due to recent CID-specific failure",
                                 peerID.toBase58(),
                                 cid.toString().value() );
@@ -590,8 +609,15 @@ namespace sgns::crdt
             }
         }
 
-        logger_->error( "No usable route candidates left for CID {}", cid.toString().value() );
-        return outcome::failure( Error::ROUTE_NOT_FOUND );
+        // OBS-02: route entries existed (GetRouteKeys succeeded above) but
+        // the loop consumed every candidate without a delivery - all were
+        // skipped (blacklist / CID suppression) or failed. That is the
+        // all-peers-dead terminal, DISTINCT from the no-entry ROUTE_NOT
+        // _FOUND above, so job-level failure accounting can tell a
+        // never-advertised root from a root whose providers all proved dead.
+        logger_->error( "All route candidates exhausted for CID {} (every candidate was skipped or failed)",
+                        cid.toString().value() );
+        return outcome::failure( Error::ALL_ROUTES_EXHAUSTED );
     }
 
     outcome::result<void> GraphsyncDAGSyncer::removeNode( const CID &cid )
@@ -1393,12 +1419,35 @@ namespace sgns::crdt
 
     void GraphsyncDAGSyncer::RecordInFlightBlocked() const
     {
-        uint64_t new_value = 0;
-        {
-            std::lock_guard<std::mutex> lock( skip_counters_mutex_ );
-            new_value = ++skip_counters_.in_flight_blocked;
-        }
+        const uint64_t new_value =
+            skip_in_flight_blocked_.fetch_add( 1, std::memory_order_relaxed ) + 1;
         logger_->debug( "Skip reason: fetch attempt blocked by in-flight request (in_flight_blocked {})", new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordNoRoute() const
+    {
+        const uint64_t new_value = skip_no_route_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: no route entry existed (no_route {})", new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordSkippedBlacklist() const
+    {
+        const uint64_t new_value = skip_skipped_blacklist_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: candidate skipped by connection blacklist (skipped_blacklist {})", new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordSkippedCidSuppression() const
+    {
+        const uint64_t new_value =
+            skip_skipped_cid_suppression_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: candidate skipped by CID-failure suppression (skipped_cid_suppression {})",
+            new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordBudgetExhausted() const
+    {
+        const uint64_t new_value = skip_budget_exhausted_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: total fetch budget exhausted (budget_exhausted {})", new_value );
     }
 
     boost::optional<GraphsyncDAGSyncer::PeerKey> GraphsyncDAGSyncer::FindPeerKey( const PeerId &peer ) const
@@ -1521,10 +1570,20 @@ namespace sgns::crdt
         return snapshot;
     }
 
-    GraphsyncDAGSyncer::SkipReasonCounters GraphsyncDAGSyncer::GetSkipReasonCounters() const
+    GraphsyncDAGSyncer::SkipReasonCounters GraphsyncDAGSyncer::GetSkipCounters() const
     {
-        std::lock_guard<std::mutex> lock( skip_counters_mutex_ );
-        return skip_counters_;
+        SkipReasonCounters counters;
+        counters.in_flight_blocked       = skip_in_flight_blocked_.load( std::memory_order_relaxed );
+        counters.no_route                = skip_no_route_.load( std::memory_order_relaxed );
+        counters.skipped_blacklist       = skip_skipped_blacklist_.load( std::memory_order_relaxed );
+        counters.skipped_cid_suppression = skip_skipped_cid_suppression_.load( std::memory_order_relaxed );
+        counters.budget_exhausted        = skip_budget_exhausted_.load( std::memory_order_relaxed );
+        return counters;
+    }
+
+    std::chrono::steady_clock::time_point GraphsyncDAGSyncer::GetSteadyClockNow() const
+    {
+        return steady_now_();
     }
 
     bool GraphsyncDAGSyncer::IsConnectionFailureStatus( ResponseStatusCode code )

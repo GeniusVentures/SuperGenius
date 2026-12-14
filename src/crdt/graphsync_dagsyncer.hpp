@@ -59,6 +59,7 @@ namespace sgns::crdt
             GRAPHSYNC_IS_NULL,     ///< Graphsync member is nullptr
             HOST_IS_NULL,          ///< Host member is nullptr
             IN_FLIGHT_BLOCKED,     ///< The vendored one-in-flight guard blocked this fetch attempt (the peer was not tried)
+            ALL_ROUTES_EXHAUSTED,  ///< Route entries existed but every candidate was skipped or failed (distinct from ROUTE_NOT_FOUND: a route entry existed at all)
         };
 
         struct BlacklistEntry
@@ -115,13 +116,24 @@ namespace sgns::crdt
             bool     ever_connected     = false; ///< connection credit flag
         };
 
-        /// @brief Per-fetch skip-reason counters (D-03 v0: in-flight-blocked
-        ///        only; later plans extend with no-route /
-        ///        all-peers-exhausted so zombie frequency is measurable
-        ///        without log forensics).
+        /// @brief Session-aggregate skip-reason counters (D-03/OBS-02): one
+        ///        class per skip decision in the getNode loop, so zombie
+        ///        frequency and no-route resets are measurable without log
+        ///        forensics. The snapshot surface (GetSkipCounters) feeds
+        ///        the CrdtDatastore health rollup.
+        /// @note no_route (zero route entries) and skipped_blacklist /
+        ///       skipped_cid_suppression (candidates existed but were
+        ///       skipped) stay SEPARATE classes: the former is the
+        ///       ROUTE_NOT_FOUND terminal, the latter two feed the
+        ///       ALL_ROUTES_EXHAUSTED terminal (adjacent-but-distinct
+        ///       reasons, OBS-02).
         struct SkipReasonCounters
         {
-            uint64_t in_flight_blocked = 0; ///< fetch attempts failed fast by the vendored one-in-flight guard
+            uint64_t in_flight_blocked = 0;       ///< fetch attempts failed fast by the vendored one-in-flight guard
+            uint64_t no_route = 0;                ///< fetch attempts that found no route entry at all
+            uint64_t skipped_blacklist = 0;       ///< candidate peers skipped because connection-blacklisted
+            uint64_t skipped_cid_suppression = 0; ///< candidate peers skipped by per-(peer, CID) failure suppression
+            uint64_t budget_exhausted = 0;        ///< fetch attempts abandoned at the total time budget
         };
 
         GraphsyncDAGSyncer( std::shared_ptr<IpfsDatastore> block_datastore,
@@ -278,13 +290,32 @@ namespace sgns::crdt
         BlacklistSnapshot GetBlacklistSnapshot( const PeerId &peer ) const;
 
         /**
-         * @brief Point-in-time copy of the per-fetch skip-reason counters (D-03).
-         * @return current counter values.
-         * @note Test/rollup observation seam; the getNode fetch loop is the
-         *       sole writer. In-flight-blocked failures never
-         *       connection-blacklist any peer (D-01).
+         * @brief Point-in-time copy of the session-aggregate skip-reason
+         *        counters (D-03/OBS-01/OBS-02).
+         * @return all five counters (in_flight_blocked, no_route,
+         *         skipped_blacklist, skipped_cid_suppression,
+         *         budget_exhausted) as a plain-value snapshot.
+         * @note Pure read of the relaxed atomics (the failedRootRetryCount_
+         *       atomic-mirror pattern: the single DAG worker thread is the
+         *       sole writer, snapshot readers never block it). The
+         *       CrdtDatastore health snapshot and the periodic WARN rollup
+         *       consume this surface. In-flight-blocked failures never
+         *       connection-blacklist any peer (D-01) - the counter counts,
+         *       the blame never lands.
          */
-        SkipReasonCounters GetSkipReasonCounters() const;
+        SkipReasonCounters GetSkipCounters() const;
+
+        /**
+         * @brief The single time authority for new timing state (D-06).
+         * @return the injected steady clock's current time point;
+         *         production returns steady_clock::now(), logic-level
+         *         tests inject the ManualClock.
+         * @note The CrdtDatastore's sync-health rollup cadence reads through
+         *       this accessor so ONE clock governs the whole cadence chain
+         *       (rollup gate, stats recency/decay, idle-horizon sweeps) -
+         *       no second clock source, no dedicated timer.
+         */
+        std::chrono::steady_clock::time_point GetSteadyClockNow() const;
 
         /**
          * @brief Decayed reliability score for one registry peer (REL-01).
@@ -420,8 +451,16 @@ namespace sgns::crdt
         void RecordPeerDialFailure( PeerKey peer ) const;
         ///@}
 
-        /// D-03 skip-reason counter leaf (in-flight-blocked class only).
+        /// @name D-03/OBS-02 skip-reason counter leaves (one per class)
+        /// Each bumps its relaxed atomic and logs one debug line - the
+        /// getNode fetch loop is the sole writer (no lock, no mutex).
+        ///@{
         void RecordInFlightBlocked() const;
+        void RecordNoRoute() const;
+        void RecordSkippedBlacklist() const;
+        void RecordSkippedCidSuppression() const;
+        void RecordBudgetExhausted() const;
+        ///@}
 
         /// Registry reverse lookup (PeerId -> PeerKey) so BlackListPeer can
         /// record stats without changing its PeerId-facing signature.
@@ -485,9 +524,17 @@ namespace sgns::crdt
         mutable PeerStatsSnapshot peer_stats_;
         mutable std::mutex        peer_stats_mutex_;
 
-        // Per-fetch skip-reason counters (D-03)
-        mutable SkipReasonCounters skip_counters_;
-        mutable std::mutex         skip_counters_mutex_;
+        // Session-aggregate skip-reason counters (D-03/OBS-02): relaxed
+        // atomics, no mutex - the single DAG worker thread is the sole
+        // writer, snapshot readers (GetSkipCounters, the health rollup)
+        // never block it and never tear (the failedRootRetryCount_
+        // atomic-mirror pattern, one notch simpler: the atomics ARE the
+        // storage - there is no guarded map to mirror).
+        mutable std::atomic<uint64_t> skip_in_flight_blocked_{ 0 };
+        mutable std::atomic<uint64_t> skip_no_route_{ 0 };
+        mutable std::atomic<uint64_t> skip_skipped_blacklist_{ 0 };
+        mutable std::atomic<uint64_t> skip_skipped_cid_suppression_{ 0 };
+        mutable std::atomic<uint64_t> skip_budget_exhausted_{ 0 };
 
         /// Injected steady clock (D-06); the ctor binds nullptr to
         /// steady_clock::now() so production behavior is unchanged.
