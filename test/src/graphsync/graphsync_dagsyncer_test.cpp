@@ -205,6 +205,24 @@ namespace sgns::crdt
             return ipfs_lite::ipld::IPLDNodeImpl::createFromString( content );
         }
 
+        /// @brief Parent node with two named link children (ATTR-03 child
+        ///        routes): addChild invalidates the cached IPLDBlock, so
+        ///        getCID()/serialize() reflect content+links afterwards -
+        ///        the exact node shape BlockReceivedCallback's
+        ///        TraverseCIDsLinks walks.
+        std::shared_ptr<ipfs_lite::ipld::IPLDNode> makeNodeWithLinks(
+            std::shared_ptr<ipfs_lite::ipld::IPLDNode> &out_child_a,
+            std::shared_ptr<ipfs_lite::ipld::IPLDNode> &out_child_b )
+        {
+            out_child_a = makeLeafNode( "link-child-a" );
+            out_child_b = makeLeafNode( "link-child-b" );
+            auto parent       = makeLeafNode( "link-parent" );
+            auto parent_impl  = std::static_pointer_cast<ipfs_lite::ipld::IPLDNodeImpl>( parent );
+            (void) parent_impl->addChild( "child_a", out_child_a );
+            (void) parent_impl->addChild( "child_b", out_child_b );
+            return parent;
+        }
+
         ManualClock clock_;
 
         std::shared_ptr<sgns::ipfs_pubsub::GossipPubSub>         pubsub_;
@@ -280,5 +298,445 @@ namespace sgns::crdt
         const auto dead_snapshot = dag_syncer_->GetBlacklistSnapshot( dead_peer_id );
         EXPECT_GE( dead_snapshot.failures, 1 );
         EXPECT_FALSE( dead_snapshot.ever_connected );
+    }
+
+    // D-01/D-02/D-03: a request the vendored layer REJECTS was never tried.
+    // Three rejection shapes, none of which may blame the target peer:
+    // (1) the pre-check observes the one-in-flight guard IN_PROGRESS;
+    // (2) makeRequest is rejected outright (RS_REJECTED_LOCALLY via the
+    //     async notify, request never tracked -> wait-loop state-miss);
+    // (3) the rejection notify arrives MID-wait while the tracked state is
+    //     still IN_PROGRESS (e.g. stop()-driven cancellation leaves the
+    //     tracked entry behind).
+    // All three fail fast with Error::IN_FLIGHT_BLOCKED, increment the
+    // in-flight-blocked counter, and leave no blacklist entry and no
+    // CID-failure suppression for the target peer.
+    TEST_F( GraphsyncDAGSyncerTest, InFlightBlockedFailsFastWithoutBlame )
+    {
+        const auto node  = makeLeafNode( "inflight-payload" );
+        const auto cid   = node->getCID();
+        const auto peerA = makePeerId( 0xE5 );
+        dag_syncer_->AddRoute( cid, peerA, makeAddresses( 4403 ) );
+
+        // ---- (1) pre-check: scripted IN_PROGRESS blocks before any dial ----
+        fake_graphsync_->setRequestState( cid, FakeGraphsync::RequestState::IN_PROGRESS );
+        const auto blocked = dag_syncer_->getNode( cid );
+        ASSERT_TRUE( blocked.has_failure() );
+        EXPECT_TRUE( blocked.error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED );
+        // The peer was not tried: no request was ever issued for it.
+        EXPECT_TRUE( fake_graphsync_->requestLog().empty() );
+        // No blame: default blacklist state, counter at 1.
+        const auto snapshot_a = dag_syncer_->GetBlacklistSnapshot( peerA );
+        EXPECT_EQ( snapshot_a.failures, 0 );
+        EXPECT_FALSE( snapshot_a.ever_connected );
+        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 1 );
+
+        // The blocked attempt left no CID-failure suppression: once the
+        // in-flight state clears, the peer is attempted again.
+        fake_graphsync_->silentCleanup( cid );
+        std::atomic<bool>                    retry_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> retry_result;
+        {
+            ThreadJoinGuard retry_guard( std::thread( [&]()
+                                                      {
+                                                          retry_result = dag_syncer_->getNode( cid );
+                                                          retry_done   = true;
+                                                      } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "peer skipped after an in-flight-blocked attempt - CID-failure suppression leaked";
+            ASSERT_EQ( fake_graphsync_->requestLog().front().first.toBase58(), peerA.toBase58() );
+            fake_graphsync_->deliverBlock( cid, node->serialize() );
+            fake_graphsync_->completeRequest( cid );
+            ASSERT_TRUE( waitUntil( [&]() { return retry_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+        }
+        ASSERT_TRUE( retry_result.has_value() && retry_result.value().has_value() );
+
+        // ---- (2) makeRequest rejected outright (one-in-flight guard) ----
+        const auto node2 = makeLeafNode( "inflight-rejected-payload" );
+        const auto cid2  = node2->getCID();
+        const auto peerC = makePeerId( 0xE6 );
+        dag_syncer_->AddRoute( cid2, peerC, makeAddresses( 4404 ) );
+
+        fake_graphsync_->setRejectNext();
+        const auto rejected = dag_syncer_->getNode( cid2 );
+        ASSERT_TRUE( rejected.has_failure() );
+        // A vendored rejection is an immediate terminal for THIS attempt,
+        // distinct from budget expiry (D-02) - never ROUTE_NOT_FOUND.
+        EXPECT_TRUE( rejected.error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED )
+            << "rejected request blamed/failed over instead of failing fast: "
+            << rejected.error().message();
+        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 2 );
+        // No blacklist entry and no CID-failure record for the never-dialed peer.
+        const auto snapshot_c = dag_syncer_->GetBlacklistSnapshot( peerC );
+        EXPECT_EQ( snapshot_c.failures, 0 );
+        EXPECT_FALSE( snapshot_c.ever_connected );
+
+        // The rejected peer remains dialable immediately (no suppression):
+        // the next attempt issues a real request to it.
+        std::atomic<bool>                    retry2_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> retry2_result;
+        {
+            ThreadJoinGuard retry2_guard( std::thread( [&]()
+                                                       {
+                                                           retry2_result = dag_syncer_->getNode( cid2 );
+                                                           retry2_done   = true;
+                                                       } ) );
+            ASSERT_TRUE( waitUntil(
+                [&]() { return fake_graphsync_->requestLog().size() >= 2; },
+                std::chrono::milliseconds( 5000 ) ) )
+                << "rejected peer was skipped on retry - blame leaked from the rejection path";
+            ASSERT_EQ( fake_graphsync_->requestLog().at( 1 ).first.toBase58(), peerC.toBase58() );
+            fake_graphsync_->deliverBlock( cid2, node2->serialize() );
+            fake_graphsync_->completeRequest( cid2 );
+            ASSERT_TRUE( waitUntil( [&]() { return retry2_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+        }
+        ASSERT_TRUE( retry2_result.has_value() && retry2_result.value().has_value() );
+
+        // ---- (3) rejection notify observed MID-wait (tracked IN_PROGRESS) ----
+        const auto node3 = makeLeafNode( "inflight-midwait-payload" );
+        const auto cid3  = node3->getCID();
+        const auto peerD = makePeerId( 0xE7 );
+        dag_syncer_->AddRoute( cid3, peerD, makeAddresses( 4405 ) );
+
+        std::atomic<bool>                    midwait_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> midwait_result;
+        {
+            ThreadJoinGuard midwait_guard( std::thread( [&]()
+                                                        {
+                                                            midwait_result = dag_syncer_->getNode( cid3 );
+                                                            midwait_done   = true;
+                                                        } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 3; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            // The request is accepted and tracked IN_PROGRESS; the terminal
+            // rejection notify now fires while the tracked entry lives -
+            // the wait loop must observe the rejection and exit at once
+            // (not spin to the 20 s budget).
+            fake_graphsync_->failStaleRequest( cid3,
+                                               FakeGraphsync::ResponseStatusCode::RS_REJECTED_LOCALLY );
+            ASSERT_TRUE( waitUntil( [&]() { return midwait_done.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                << "mid-wait rejection did not fail fast (still waiting on IN_PROGRESS)";
+        }
+        ASSERT_TRUE( midwait_result.has_value() && midwait_result.value().has_failure() );
+        EXPECT_TRUE( midwait_result.value().error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED );
+        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 3 );
+        const auto snapshot_d = dag_syncer_->GetBlacklistSnapshot( peerD );
+        EXPECT_EQ( snapshot_d.failures, 0 );
+        EXPECT_FALSE( snapshot_d.ever_connected );
+    }
+
+    // VEND-02: a block arriving with no attribution context is stored
+    // WITHOUT credit, WITHOUT route mutation, and WITHOUT any stats event
+    // (T-01-01: unsolicited blocks cannot farm connection credit).
+    TEST_F( GraphsyncDAGSyncerTest, UnsolicitedBlockStoredWithoutCredit )
+    {
+        std::shared_ptr<ipfs_lite::ipld::IPLDNode> child_a, child_b;
+        const auto parent = makeNodeWithLinks( child_a, child_b );
+        const auto cid     = parent->getCID();
+        const auto link_a  = child_a->getCID();
+        const auto link_b  = child_b->getCID();
+
+        // A pre-existing route for the delivered CID (announcement-shaped):
+        // the unsolicited delivery must not mutate it, and the old
+        // route-guess code would have created child routes off it.
+        const auto route_peer = makePeerId( 0xF8 );
+        dag_syncer_->AddRoute( cid, route_peer, makeAddresses( 4406 ) );
+
+        // No request was ever armed for this CID.
+        fake_graphsync_->deliverBlock( cid, parent->serialize() );
+
+        // Stored: retrievable without a request.
+        const auto stored = dag_syncer_->GetNodeWithoutRequest( cid );
+        ASSERT_TRUE( stored.has_value() ) << stored.error().message();
+
+        // No credit, no stats event for any peer.
+        EXPECT_TRUE( dag_syncer_->GetPeerStatsSnapshot().empty() );
+        const auto route_peer_snapshot = dag_syncer_->GetBlacklistSnapshot( route_peer );
+        EXPECT_EQ( route_peer_snapshot.failures, 0 );
+        EXPECT_FALSE( route_peer_snapshot.ever_connected );
+
+        // No route mutation: the link CIDs gained no routes (the old
+        // first-entry-guess credit would have added child routes pointing
+        // at route_peer), so fetching a link finds no route at all.
+        const auto link_fetch = dag_syncer_->getNode( link_a );
+        ASSERT_TRUE( link_fetch.has_failure() );
+        EXPECT_TRUE( link_fetch.error() == GraphsyncDAGSyncer::Error::ROUTE_NOT_FOUND );
+        const auto link_b_fetch = dag_syncer_->getNode( link_b );
+        ASSERT_TRUE( link_b_fetch.has_failure() );
+        // Stats still untouched by the failed link fetches: no dial was
+        // issued (no route), so no dial attempt was recorded either.
+        EXPECT_TRUE( dag_syncer_->GetPeerStatsSnapshot().empty() );
+        EXPECT_TRUE( fake_graphsync_->requestLog().empty() );
+    }
+
+    // VEND-02: terminal-status teardown is request-scoped. After the
+    // request fails terminally, the entry is gone - a later identical
+    // delivery behaves as unsolicited (no second credit).
+    TEST_F( GraphsyncDAGSyncerTest, StaleEntryTeardownOnTerminalStatus )
+    {
+        const auto node  = makeLeafNode( "teardown-payload" );
+        const auto cid   = node->getCID();
+        const auto peerA = makePeerId( 0x11 );
+        dag_syncer_->AddRoute( cid, peerA, makeAddresses( 4407 ) );
+
+        std::atomic<bool>                    get_node_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> get_node_result;
+        {
+            ThreadJoinGuard join_guard( std::thread( [&]()
+                                                     {
+                                                         get_node_result = dag_syncer_->getNode( cid );
+                                                         get_node_done   = true;
+                                                     } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            // Terminal status (connection-class, so the blacklist path also
+            // runs): the progress callback and the FAILED branch both tear
+            // the entry down generation-matched.
+            fake_graphsync_->failRequest( cid, FakeGraphsync::ResponseStatusCode::RS_CANNOT_CONNECT );
+            ASSERT_TRUE( waitUntil( [&]() { return get_node_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+        }
+        ASSERT_TRUE( get_node_result.has_value() && get_node_result.value().has_failure() );
+
+        // The entry is gone: the late delivery is unsolicited - stored
+        // without credit (blocks_served stays 0) and without the
+        // ever_connected flip a credit would have produced.
+        fake_graphsync_->deliverBlock( cid, node->serialize() );
+        ASSERT_TRUE( dag_syncer_->GetNodeWithoutRequest( cid ).has_value() );
+
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 1 );
+        const auto &peer_stats = stats.at( 0 );
+        EXPECT_EQ( peer_stats.dial_attempts, 1 );
+        EXPECT_GE( peer_stats.dial_failures, 1 );
+        EXPECT_EQ( peer_stats.blocks_served, 0 ) << "late delivery after teardown was credited";
+
+        const auto snapshot = dag_syncer_->GetBlacklistSnapshot( peerA );
+        EXPECT_GE( snapshot.failures, 1 );
+        EXPECT_FALSE( snapshot.ever_connected ) << "late delivery after teardown flipped ever_connected";
+    }
+
+    // VEND-02: a terminal signal belonging to an OLDER attempt must not
+    // tear down a newer arm - the fresh entry survives the stale signal
+    // and still credits its peer on delivery.
+    TEST_F( GraphsyncDAGSyncerTest, GenerationMismatchDoesNotTearDown )
+    {
+        const auto node  = makeLeafNode( "generation-payload" );
+        const auto cid   = node->getCID();
+        const auto peerA = makePeerId( 0x22 );
+        const auto peerB = makePeerId( 0x33 );
+        dag_syncer_->AddRoute( cid, peerA, makeAddresses( 4408 ) );
+        dag_syncer_->AddRoute( cid, peerB, makeAddresses( 4409 ) );
+
+        std::atomic<bool>                    get_node_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> get_node_result;
+        {
+            ThreadJoinGuard join_guard( std::thread( [&]()
+                                                     {
+                                                         get_node_result = dag_syncer_->getNode( cid );
+                                                         get_node_done   = true;
+                                                     } ) );
+
+            // Attempt 1 arms the entry for A (generation 1); the vendored
+            // tracked entry then vanishes silently (cleanup sweep with no
+            // notify), which fails the fetch over to B.
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            ASSERT_EQ( fake_graphsync_->requestLog().front().first.toBase58(), peerA.toBase58() );
+            fake_graphsync_->silentCleanup( cid );
+
+            // Attempt 2 re-arms the entry for B with a fresh generation.
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 2; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            ASSERT_EQ( fake_graphsync_->requestLog().at( 1 ).first.toBase58(), peerB.toBase58() );
+
+            // A STALE terminal signal from attempt 1 fires while the entry
+            // holds attempt 2's generation - teardown must not match.
+            fake_graphsync_->failStaleRequest( cid, FakeGraphsync::ResponseStatusCode::RS_CANNOT_CONNECT );
+
+            // The fresh entry survives: B's block is credited to B.
+            fake_graphsync_->deliverBlock( cid, node->serialize() );
+            fake_graphsync_->completeRequest( cid );
+            ASSERT_TRUE( waitUntil( [&]() { return get_node_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+        }
+        ASSERT_TRUE( get_node_result.has_value() && get_node_result.value().has_value() )
+            << "getNode should return the fetched node";
+
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        // Registry keys: A = 0, B = 1.
+        ASSERT_EQ( stats.size(), 2 );
+        EXPECT_EQ( stats.at( 0 ).dial_attempts, 1 );
+        EXPECT_GE( stats.at( 0 ).dial_failures, 1 ); // blacklisted at the state-miss failover
+        EXPECT_EQ( stats.at( 0 ).blocks_served, 0 );
+        EXPECT_EQ( stats.at( 1 ).blocks_served, 1 ) << "stale terminal signal tore down the fresh entry";
+    }
+
+    // ATTR-03: link CIDs of a served block gain the ACTUAL serving peer in
+    // their route lists, so subtree fetchability no longer depends on the
+    // publisher's dialability. The uninvolved third peer (the root's
+    // first-route entry - the old code's child-route target) must never
+    // receive a link fetch.
+    TEST_F( GraphsyncDAGSyncerTest, ChildRoutesTargetServingPeer )
+    {
+        std::shared_ptr<ipfs_lite::ipld::IPLDNode> child_a, child_b;
+        const auto parent = makeNodeWithLinks( child_a, child_b );
+        const auto cid     = parent->getCID();
+        const auto link_a  = child_a->getCID();
+        const auto link_b  = child_b->getCID();
+
+        const auto uninvolved_peer = makePeerId( 0x44 );
+        const auto serving_peer    = makePeerId( 0x55 );
+        dag_syncer_->AddRoute( cid, uninvolved_peer, makeAddresses( 4410 ) );
+        dag_syncer_->AddRoute( cid, serving_peer, makeAddresses( 4411 ) );
+
+        std::atomic<bool>                    root_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> root_result;
+        {
+            ThreadJoinGuard join_guard( std::thread( [&]()
+                                                     {
+                                                         root_result = dag_syncer_->getNode( cid );
+                                                         root_done   = true;
+                                                     } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            ASSERT_EQ( fake_graphsync_->requestLog().front().first.toBase58(), uninvolved_peer.toBase58() );
+            // Content-class failure (no blacklist): the uninvolved peer
+            // stays ROUTABLE, so a link fetch routed to it would be issued.
+            fake_graphsync_->failRequest( cid, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 2; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            ASSERT_EQ( fake_graphsync_->requestLog().at( 1 ).first.toBase58(), serving_peer.toBase58() );
+            fake_graphsync_->deliverBlock( cid, parent->serialize() );
+            fake_graphsync_->completeRequest( cid );
+            ASSERT_TRUE( waitUntil( [&]() { return root_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+        }
+        ASSERT_TRUE( root_result.has_value() && root_result.value().has_value() );
+
+        // Every link CID's only route is the serving peer: fetching each
+        // link issues the request to the serving peer, never to the
+        // uninvolved first-route peer (the old bug's target).
+        for ( const auto &link_cid : { link_a, link_b } )
+        {
+            std::atomic<bool>                    link_done{ false };
+            boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> link_result;
+            {
+                ThreadJoinGuard link_guard( std::thread( [&]()
+                                                         {
+                                                             link_result = dag_syncer_->getNode( link_cid );
+                                                             link_done   = true;
+                                                         } ) );
+                ASSERT_TRUE( waitUntil(
+                    [&]() { return !fake_graphsync_->requestLog().empty()
+                                    && fake_graphsync_->requestLog().back().second == link_cid; },
+                    std::chrono::milliseconds( 5000 ) ) )
+                    << "link fetch never issued a request - no route for the link CID";
+                EXPECT_EQ( fake_graphsync_->requestLog().back().first.toBase58(), serving_peer.toBase58() )
+                    << "link fetch went to a peer other than the serving peer";
+                const auto link_payload =
+                    ( link_cid == link_a ) ? child_a->serialize() : child_b->serialize();
+                fake_graphsync_->deliverBlock( link_cid, link_payload );
+                fake_graphsync_->completeRequest( link_cid );
+                ASSERT_TRUE( waitUntil( [&]() { return link_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+            }
+            ASSERT_TRUE( link_result.has_value() && link_result.value().has_value() );
+        }
+
+        // The uninvolved peer was never asked for any link CID.
+        for ( const auto &request : fake_graphsync_->requestLog() )
+        {
+            if ( request.second == link_a || request.second == link_b )
+            {
+                EXPECT_EQ( request.first.toBase58(), serving_peer.toBase58() );
+            }
+        }
+    }
+
+    // SC#1/VEND-01 zombie window: the first fetch is abandoned at the REAL
+    // 20 s total budget with the entry still armed; a retry while the
+    // zombie lives returns IN_FLIGHT_BLOCKED promptly (counter 1); the
+    // late delivery then credits the ARMING peer - not the peer the retry
+    // targeted. Sequenced last: it pays one real 20 s budget expiry
+    // (Pitfall 6, documented and accepted - kTotalFetchTimeout is a
+    // file-local production constant with no test override).
+    TEST_F( GraphsyncDAGSyncerTest, ZombieLateDeliveryCreditsArmingPeer )
+    {
+        const auto node = makeLeafNode( "zombie-payload" );
+        const auto cid  = node->getCID();
+
+        const auto arming_peer = makePeerId( 0x66 );
+        const auto retry_peer  = makePeerId( 0x77 );
+        dag_syncer_->AddRoute( cid, arming_peer, makeAddresses( 4412 ) );
+        dag_syncer_->AddRoute( cid, retry_peer, makeAddresses( 4413 ) );
+
+        // A pre-existing (expired) blacklist entry on the arming peer makes
+        // the late-delivery credit's ever_connected flip observable; the
+        // flat 100 ms override is RAII-guarded (roadmap constraint).
+        BlacklistBackoffGuard backoff_guard( 100 );
+        dag_syncer_->AddToBlackList( arming_peer );
+        ASSERT_TRUE( waitUntil( [&]() { return !dag_syncer_->IsOnBlackList( arming_peer ); },
+                                std::chrono::milliseconds( 5000 ) ) )
+            << "blacklist entry never expired under the flat test backoff";
+
+        std::atomic<bool>                    first_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> first_result;
+        {
+            ThreadJoinGuard join_guard( std::thread( [&]()
+                                                     {
+                                                         first_result = dag_syncer_->getNode( cid );
+                                                         first_done   = true;
+                                                     } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            ASSERT_EQ( fake_graphsync_->requestLog().front().first.toBase58(), arming_peer.toBase58() );
+            // The fake keeps the request IN_PROGRESS and holds the
+            // callback: the fetch runs to the real 20 s budget and is
+            // abandoned WITHOUT teardown (SC#1 - the request is still live
+            // in the vendored layer).
+            ASSERT_TRUE( waitUntil( [&]() { return first_done.load(); },
+                                    std::chrono::milliseconds( 30000 ) ) )
+                << "the real 20 s fetch budget never expired";
+        }
+        // Only the arming peer was dialed: the budget was exhausted before
+        // the retry peer's turn (ROUTE_NOT_FOUND - the retry ladder owns
+        // the re-attempt).
+        ASSERT_TRUE( first_result.has_value() && first_result.value().has_failure() );
+
+        // Retry while the zombie lives: the arming peer is CID-suppressed
+        // (the budget-expiry recorded a CID failure for it), so the retry
+        // reaches the SECOND route peer - and the pre-check blocks it
+        // immediately with IN_FLIGHT_BLOCKED (D-02 fail fast).
+        std::atomic<bool>                    retry_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> retry_result;
+        {
+            ThreadJoinGuard retry_guard( std::thread( [&]()
+                                                      {
+                                                          retry_result = dag_syncer_->getNode( cid );
+                                                          retry_done   = true;
+                                                      } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return retry_done.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                << "retry while the zombie lives did not fail fast";
+        }
+        ASSERT_TRUE( retry_result.has_value() && retry_result.value().has_failure() );
+        EXPECT_TRUE( retry_result.value().error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED );
+        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 1 );
+        // The retry never dialed anyone: only the arming request exists.
+        ASSERT_EQ( fake_graphsync_->requestLog().size(), 1 );
+
+        // The late zombie delivery: credit lands on the ARMING peer - the
+        // entry survived the abandonment (ATTR-01's whole point).
+        fake_graphsync_->deliverBlock( cid, node->serialize() );
+        ASSERT_TRUE( dag_syncer_->GetNodeWithoutRequest( cid ).has_value() );
+
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        // Registry keys: arming peer = 0, retry peer = 1.
+        ASSERT_EQ( stats.size(), 2 );
+        EXPECT_EQ( stats.at( 0 ).dial_attempts, 1 );
+        EXPECT_EQ( stats.at( 0 ).blocks_served, 1 ) << "late zombie delivery did not credit the arming peer";
+        EXPECT_EQ( stats.at( 1 ).blocks_served, 0 ) << "the retry target was credited without serving";
+
+        const auto arming_snapshot = dag_syncer_->GetBlacklistSnapshot( arming_peer );
+        EXPECT_TRUE( arming_snapshot.ever_connected ) << "credit did not flip ever_connected on the arming peer";
+        EXPECT_EQ( arming_snapshot.failures, 0 );
     }
 } // namespace sgns::crdt
