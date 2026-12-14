@@ -107,6 +107,58 @@ namespace sgns::crdt
                                 continue;
                             }
 
+                            // Sync-health rollup gate (OBS-01/SC#5, D-06): rides
+                            // the existing 500 ms worker tick - NO dedicated
+                            // timer. The gate reads the dagsyncer's injected
+                            // clock (the single time authority through
+                            // GetSteadyClockNow), so the cadence is deterministic
+                            // under a scripted clock. The per-tick
+                            // dynamic_pointer_cast is a cheap RTTI check plus a
+                            // refcount bump on an already-held pointer; a null
+                            // cast (CustomDagSyncer-backed datastore) skips the
+                            // gate entirely with zero observable effect.
+                            if ( auto graphsync_syncer =
+                                     std::dynamic_pointer_cast<GraphsyncDAGSyncer>( self->dagSyncer_ ) )
+                            {
+                                const auto now     = graphsync_syncer->GetSteadyClockNow();
+                                bool rollup_due = false;
+                                {
+                                    std::lock_guard<std::mutex> rollup_lock( self->dagWorkerMutex_ );
+                                    rollup_due = ( now - self->last_rollup_ ) >= kSyncHealthRollupInterval;
+                                }
+                                if ( rollup_due )
+                                {
+                                    // The rollup doubles as the stats-eviction cadence
+                                    // (D-06): sweep first, then summarize what survived.
+                                    graphsync_syncer->SweepStaleStats();
+                                    const auto health = self->GetSyncHealth();
+                                    self->logger_->warn(
+                                        "CRDT sync health rollup #{}: jobs pending={} completed={} failed={} "
+                                        "retrying={} given_up={} (given_up_total={}) | skip counters: no_route={} "
+                                        "skipped_blacklist={} skipped_cid_suppression={} budget_exhausted={} "
+                                        "in_flight_blocked={} | failure_records={} | peer stats entries={}",
+                                        health.rollup_count + 1,
+                                        health.pending,
+                                        health.completed,
+                                        health.failed,
+                                        health.retrying,
+                                        health.given_up,
+                                        health.given_up_total,
+                                        health.skip_counters.no_route,
+                                        health.skip_counters.skipped_blacklist,
+                                        health.skip_counters.skipped_cid_suppression,
+                                        health.skip_counters.budget_exhausted,
+                                        health.skip_counters.in_flight_blocked,
+                                        health.failure_records.size(),
+                                        health.peer_stats.size() );
+                                    {
+                                        std::lock_guard<std::mutex> rollup_lock( self->dagWorkerMutex_ );
+                                        self->last_rollup_ = now;
+                                    }
+                                    self->rollup_count_.fetch_add( 1, std::memory_order_relaxed );
+                                }
+                            }
+
                             // One recovery block per iteration leaves regular jobs able to progress.
                             self->ProcessForcedWalkStep();
 
@@ -2186,8 +2238,24 @@ namespace sgns::crdt
 
     void CrdtDatastore::MarkJobFailedLocked( const CID &cid, bool schedule_retry, std::error_code reason )
     {
-        (void) reason; // reason capture (OBS-02) lands with the GREEN commit
         pending_jobs_[cid] = JobStatus::FAILED;
+        // FailureRecord (OBS-02): the job-level reason is RETAINED per CID.
+        // A repeated failure updates the record in place - attempts
+        // incremented, last_failure refreshed, first_failure preserved on
+        // the first write. A caller without a concrete reason (mid-
+        // processing failures) keeps the previously captured reason rather
+        // than clobbering it with an empty error code.
+        auto &record        = failure_records_[cid];
+        record.last_failure = std::chrono::steady_clock::now();
+        if ( record.attempts == 0 )
+        {
+            record.first_failure = record.last_failure;
+        }
+        ++record.attempts;
+        if ( reason )
+        {
+            record.error = reason;
+        }
         if ( schedule_retry )
         {
             ScheduleFailedRootRetryLocked( cid );
@@ -2202,6 +2270,12 @@ namespace sgns::crdt
         {
             // Give up locally; the sender's periodic rebroadcast remains as backstop.
             failedRootRetries_.erase( cid );
+            // OBS-02: the give-up is an EXPLICIT terminal state distinguishable
+            // from still-retrying FAILED, plus a monotonic counter for the
+            // aggregate health surface - "given up, waiting for rebroadcast"
+            // is queryable without log forensics.
+            pending_jobs_[cid] = JobStatus::GIVEN_UP;
+            given_up_count_.fetch_add( 1, std::memory_order_relaxed );
             logger_->warn( "ScheduleFailedRootRetry: giving up local retries for CID {}", cid.toString().value() );
         }
         else
@@ -2375,9 +2449,45 @@ namespace sgns::crdt
 
     CrdtDatastore::SyncHealth CrdtDatastore::GetSyncHealth()
     {
-        // Minimal API surface (RED): the aggregate implementation lands with
-        // the GREEN commit.
-        return SyncHealth{};
+        // The GetJobStatus snapshot shape (OBS-02): aggregate counts computed
+        // under dagWorkerMutex_ (job states from pending_jobs_, retrying from
+        // failedRootRetries_, failure records copied by value); the
+        // dagsyncer-sourced fields read through the same typed cast the
+        // worker-loop gate uses - a null cast (non-Graphsync DAGSyncer)
+        // leaves them at their zeroed/empty defaults rather than erroring.
+        // No dialing, no mutation, no expiry-checking reads (P13).
+        SyncHealth health;
+        {
+            std::lock_guard lock( dagWorkerMutex_ );
+            for ( const auto &[job_cid, status] : pending_jobs_ )
+            {
+                switch ( status )
+                {
+                    case JobStatus::PENDING:
+                        ++health.pending;
+                        break;
+                    case JobStatus::COMPLETED:
+                        ++health.completed;
+                        break;
+                    case JobStatus::FAILED:
+                        ++health.failed;
+                        break;
+                    case JobStatus::GIVEN_UP:
+                        ++health.given_up;
+                        break;
+                }
+            }
+            health.retrying        = failedRootRetries_.size();
+            health.failure_records = failure_records_;
+        }
+        health.given_up_total = given_up_count_.load( std::memory_order_relaxed );
+        health.rollup_count   = rollup_count_.load( std::memory_order_relaxed );
+        if ( auto graphsync_syncer = std::dynamic_pointer_cast<GraphsyncDAGSyncer>( dagSyncer_ ) )
+        {
+            health.skip_counters = graphsync_syncer->GetSkipCounters();
+            health.peer_stats    = graphsync_syncer->GetPeerStatsSnapshot();
+        }
+        return health;
     }
 
     outcome::result<void> CrdtDatastore::PrintDAG()
