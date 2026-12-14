@@ -447,6 +447,11 @@ namespace sgns::crdt
         friend class PubSubBroadcasterExt;
         friend class ::sgns::Blockchain;
         friend class ::sgns::ValidatorRegistry;
+        /// Logic-level dagsync unit suite (test/src/graphsync) reads the
+        /// private FAILED_ROOT_RETRY_BASE_DELAY for the cross-layer timing
+        /// invariant (CID-suppression strictly below the retry base);
+        /// everything else drives through the public seam.
+        friend class GraphsyncDAGSyncerTest;
 
         struct RootCIDJob
         {

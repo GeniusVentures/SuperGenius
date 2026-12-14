@@ -53,6 +53,7 @@
 #include <libp2p/multi/multihash.hpp>
 
 #include "crdt/graphsync_dagsyncer.hpp"
+#include "crdt/crdt_datastore.hpp"
 #include "blacklist_backoff_guard.hpp"
 #include "fake_graphsync.hpp"
 #include "manual_clock.hpp"
@@ -399,6 +400,19 @@ namespace sgns::crdt
         void seedZeroEntryStats( GraphsyncDAGSyncer::PeerKey key )
         {
             dag_syncer_->peer_stats_[key] = GraphsyncDAGSyncer::PeerReliabilityStats{};
+        }
+
+        /// CID-suppression window (private constant in the dagsyncer).
+        std::chrono::seconds cidFailureSuppression() const
+        {
+            return GraphsyncDAGSyncer::CID_FAILURE_SUPPRESSION;
+        }
+
+        /// Failed-root retry base delay (private constant in
+        /// CrdtDatastore - the other side of the cross-layer invariant).
+        std::chrono::seconds failedRootRetryBaseDelay() const
+        {
+            return CrdtDatastore::FAILED_ROOT_RETRY_BASE_DELAY;
         }
         ///@}
     };
@@ -1329,5 +1343,245 @@ namespace sgns::crdt
         ASSERT_TRUE(
             serveBlockFromPeer( makeLeafNode( "neutral-good-payload" ), good_peer, 4499 ).has_value() );
         EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 1 ), 1.0 );
+    }
+
+    // REL-02 (SC#4): route candidates are ordered by demonstrated
+    // reliability before the failover loop. Peer A carries a verified dial
+    // failure (blacklisted, then released by the guard's flat override so
+    // IsOnBlackList's expiry branch frees it for retry within the test
+    // window); peer B carries a verified serve. Route arrival order
+    // [A, B] must be REQUESTED [B, A] - the proven peer first. Both
+    // requests fail with a non-blacklisting terminal (RS_TIMEOUT) so both
+    // dial attempts appear in the log. Deterministic across repeated runs:
+    // 0.0 vs 1.0 is a strict ordering (stable_sort's arrival-order
+    // tie-break only matters for equal scores).
+    TEST_F( GraphsyncDAGSyncerTest, OrderingPrefersProvenPeer )
+    {
+        // Flat 100 ms backoff for A's release: the ~100 ms CV-paced scenario
+        // cycles between A's failure and the ordering walk hold the release
+        // deterministically above the override (the expiry branch of
+        // IsOnBlackList frees the peer for retry within the test window).
+        BlacklistBackoffGuard backoff_guard( 100 );
+
+        const auto peer_a = makePeerId( 0xC1 );
+        const auto peer_b = makePeerId( 0xC2 );
+
+        // Seed: A = verified dial failure, B = verified serve.
+        const auto failed =
+            failConnectionFromPeer( makeLeafNode( "ordering-bad-payload" ), peer_a, 4451 );
+        ASSERT_TRUE( failed.has_failure() );
+        ASSERT_TRUE(
+            serveBlockFromPeer( makeLeafNode( "ordering-good-payload" ), peer_b, 4452 ).has_value() );
+
+        // The ranking the sort must consume: A failures-only (0.0), B
+        // serves-only (1.0).
+        EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 0 ), 0.0 );
+        EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 1 ), 1.0 );
+
+        // The ordering fetch: route arrival order [A, B].
+        const auto node_o = makeLeafNode( "ordering-payload" );
+        const auto cid_o  = node_o->getCID();
+        dag_syncer_->AddRoute( cid_o, peer_a, makeAddresses( 4451 ) );
+        dag_syncer_->AddRoute( cid_o, peer_b, makeAddresses( 4452 ) );
+
+        std::atomic<bool>       done{ false };
+        boost::optional<NodeResult> result;
+        {
+            ThreadJoinGuard guard( std::thread( [&]() { result = dag_syncer_->getNode( cid_o ); done = true; } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_o ) >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "ordering walk: the first request never issued";
+            EXPECT_EQ( requestPeersFor( cid_o ).at( 0 ).toBase58(), peer_b.toBase58() )
+                << "the proven peer was not requested first";
+            fake_graphsync_->failRequest( cid_o, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+            // Failover to A: its released blacklist gate must admit the
+            // dial (advisory ordering never vetoes the release).
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_o ) >= 2; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "ordering walk: the known-bad peer was never dialed (skipped by a gate)";
+            fake_graphsync_->failRequest( cid_o, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+        }
+        ASSERT_TRUE( result.has_value() && result.value().has_failure() );
+
+        const auto order = requestPeersFor( cid_o );
+        ASSERT_EQ( order.size(), 2 );
+        EXPECT_EQ( order.at( 0 ).toBase58(), peer_b.toBase58() ) << "request log order must be [B, A]";
+        EXPECT_EQ( order.at( 1 ).toBase58(), peer_a.toBase58() );
+    }
+
+    // REL-02 (SC#4): neutral-mid ranks strictly between proven-good and
+    // known-bad. Route arrival order [bad, unknown, good]: the request log
+    // must show the good peer first, the unknown peer second, the bad peer
+    // last. The unknown peer has no stats entry (AddRoute creates none -
+    // the announcement-invariance property), so it scores neutral-mid.
+    TEST_F( GraphsyncDAGSyncerTest, UnknownPeerRanksBetweenBadAndGood )
+    {
+        BlacklistBackoffGuard backoff_guard( 100 );
+
+        const auto peer_bad     = makePeerId( 0xD1 );
+        const auto peer_unknown = makePeerId( 0xD2 );
+        const auto peer_good    = makePeerId( 0xD3 );
+
+        const auto failed =
+            failConnectionFromPeer( makeLeafNode( "unknown-bad-payload" ), peer_bad, 4461 );
+        ASSERT_TRUE( failed.has_failure() );
+        ASSERT_TRUE(
+            serveBlockFromPeer( makeLeafNode( "unknown-good-payload" ), peer_good, 4462 ).has_value() );
+
+        // Arrival order [bad, unknown, good] - the unknown peer is only
+        // ANNOUNCED (routed, never verified).
+        const auto node_o = makeLeafNode( "unknown-payload" );
+        const auto cid_o  = node_o->getCID();
+        dag_syncer_->AddRoute( cid_o, peer_bad, makeAddresses( 4463 ) );
+        dag_syncer_->AddRoute( cid_o, peer_unknown, makeAddresses( 4464 ) );
+        dag_syncer_->AddRoute( cid_o, peer_good, makeAddresses( 4465 ) );
+
+        std::atomic<bool>       done{ false };
+        boost::optional<NodeResult> result;
+        {
+            ThreadJoinGuard guard( std::thread( [&]() { result = dag_syncer_->getNode( cid_o ); done = true; } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_o ) >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            fake_graphsync_->failRequest( cid_o, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_o ) >= 2; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            fake_graphsync_->failRequest( cid_o, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_o ) >= 3; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "the bad peer was never dialed (skipped by a gate)";
+            fake_graphsync_->failRequest( cid_o, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+        }
+        ASSERT_TRUE( result.has_value() && result.value().has_failure() );
+
+        const auto order = requestPeersFor( cid_o );
+        ASSERT_EQ( order.size(), 3 );
+        EXPECT_EQ( order.at( 0 ).toBase58(), peer_good.toBase58() ) << "proven-good peer must be requested first";
+        EXPECT_EQ( order.at( 1 ).toBase58(), peer_unknown.toBase58() )
+            << "the unknown peer must rank second (neutral-mid)";
+        EXPECT_EQ( order.at( 2 ).toBase58(), peer_bad.toBase58() ) << "known-bad peer must be requested last";
+    }
+
+    // SC#4 cross-layer timing invariant: the CID-suppression window (4 s)
+    // must stay STRICTLY below the failed-root retry base (5 s), or local
+    // retries against a sole route no-op (the CID_FAILURE_SUPPRESSION
+    // WHY-comment scenario: at 30 s the first two retries at t+5s/t+15s
+    // deterministically skip the only route and burn their budget). Both
+    // constants are read through the fixture friendship - they are private
+    // in their owning classes. The RS_TIMEOUT exclusion from
+    // connection-blacklisting is pinned live by RSTimeoutDoesNotBlacklist
+    // (plan 01-01) - the live assertion lives there.
+    TEST_F( GraphsyncDAGSyncerTest, TimingInvariantsHold )
+    {
+        EXPECT_LT( cidFailureSuppression(), failedRootRetryBaseDelay() )
+            << "CID-suppression must release before the failed-root retry ladder re-attempts "
+               "(see the CID_FAILURE_SUPPRESSION comment)";
+    }
+
+    // REL-02 (SC#4, the unfetchability guard): a CID whose SOLE route is a
+    // peer that is BOTH connection-blacklisted and CID-suppressed must
+    // still be fetched once the suppression (real 4 s
+    // CID_FAILURE_SUPPRESSION expiry) and the backoff release both elapse
+    // - with ordering, connection-blacklisting, and CID-suppression all
+    // simultaneously active. The sort is advisory-only: it reorders the
+    // local candidate copy and can never add a skip or veto a release.
+    //
+    // Layer construction: getNode #1 fails with a connection-class status
+    // (the blacklist layer); once the flat 100 ms backoff releases, a
+    // retry fails with a content-class status (the real 4 s per-CID
+    // suppression layer); the fetch loop then retries until the
+    // suppression expires and the sole route is re-dialed. Sequenced last:
+    // ~4-6 s of real time (Pitfall 6, documented and accepted - the
+    // suppression clock has no test override, by design; the ~5 s
+    // suppression expiry is the only real-time cost of this test).
+    TEST_F( GraphsyncDAGSyncerTest, SoleRouteBlacklistedPeerStillFetchable )
+    {
+        BlacklistBackoffGuard backoff_guard( 100 );
+
+        const auto node = makeLeafNode( "sole-route-payload" );
+        const auto cid  = node->getCID();
+        const auto peer = makePeerId( 0xE1 );
+
+        // Layer 1 - the connection blacklist (never-connected ladder,
+        // compressed by the guard to a flat 100 ms).
+        const auto blacklisted = failConnectionFromPeer( node, peer, 4470 );
+        ASSERT_TRUE( blacklisted.has_failure() );
+        const auto blacklist_snapshot = dag_syncer_->GetBlacklistSnapshot( peer );
+        EXPECT_GE( blacklist_snapshot.failures, 1 ) << "the sole-route peer was never blacklisted";
+        EXPECT_FALSE( blacklist_snapshot.ever_connected );
+
+        // Layer 2 - the real CID suppression: retry until the released
+        // blacklist lets a request through, then fail it content-class.
+        // (The retry loop bounds itself by deadline, not by iteration
+        // count; a skipped attempt returns in milliseconds.)
+        bool suppression_created = false;
+        {
+            const auto phase_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 5 );
+            while ( !suppression_created )
+            {
+                ASSERT_LT( std::chrono::steady_clock::now(), phase_deadline )
+                    << "the blacklist never released for the suppression-creating retry";
+                const auto          baseline = countRequestsFor( cid );
+                std::atomic<bool>   done{ false };
+                boost::optional<NodeResult> result;
+                {
+                    ThreadJoinGuard guard(
+                        std::thread( [&]() { result = dag_syncer_->getNode( cid ); done = true; } ) );
+                    ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) > baseline || done.load(); },
+                                            std::chrono::milliseconds( 1000 ) ) );
+                    if ( countRequestsFor( cid ) > baseline )
+                    {
+                        // The blacklist released: the request re-issued. A
+                        // content-class terminal records the per-CID
+                        // suppression (4 s, real time).
+                        fake_graphsync_->failRequest( cid, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+                        suppression_created = true;
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE( dag_syncer_->ReliabilityScore( 0 ) < 0.5 )
+            << "the sole-route peer must rank known-bad while suppressed (ordering is active)";
+
+        // Layer 3 - the fetch: retry until the suppression expires (~4 s
+        // real) AND the backoff window admits the dial, then deliver.
+        NodeResult fetch_result = outcome::failure( GraphsyncDAGSyncer::Error::ROUTE_NOT_FOUND );
+        bool       fetched      = false;
+        {
+            const auto fetch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 15 );
+            while ( !fetched )
+            {
+                ASSERT_LT( std::chrono::steady_clock::now(), fetch_deadline )
+                    << "the CID never became fetchable - ordering+blacklist+suppression "
+                       "made it unfetchable";
+                const auto          baseline = countRequestsFor( cid );
+                std::atomic<bool>   done{ false };
+                boost::optional<NodeResult> result;
+                {
+                    ThreadJoinGuard guard(
+                        std::thread( [&]() { result = dag_syncer_->getNode( cid ); done = true; } ) );
+                    ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) > baseline || done.load(); },
+                                            std::chrono::milliseconds( 1000 ) ) );
+                    if ( countRequestsFor( cid ) > baseline )
+                    {
+                        // Suppression expired and backoff released: the
+                        // sole route was re-dialed - fetch it.
+                        fake_graphsync_->deliverBlock( cid, node->serialize() );
+                        fake_graphsync_->completeRequest( cid );
+                        fetched = true;
+                    }
+                }
+                fetch_result = result.value();
+            }
+        }
+        ASSERT_TRUE( fetch_result.has_value() )
+            << "the sole-route CID was not fetched after suppression expiry";
+        EXPECT_EQ( fetch_result.value()->getCID().toString().value(), cid.toString().value() );
+
+        // The sole-route peer accumulated exactly the one connection
+        // failure through the whole scenario (the RS_TIMEOUT retries are
+        // content-class - they never blacklist).
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 1 );
+        EXPECT_EQ( stats.at( 0 ).dial_failures, 1 );
     }
 } // namespace sgns::crdt
