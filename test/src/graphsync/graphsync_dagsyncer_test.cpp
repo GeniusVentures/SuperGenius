@@ -313,6 +313,22 @@ namespace sgns::crdt
     // CID-failure suppression for the target peer.
     TEST_F( GraphsyncDAGSyncerTest, InFlightBlockedFailsFastWithoutBlame )
     {
+        // Wait for N makeRequest calls for one specific CID: the global
+        // log size is unusable across multi-part scenarios (earlier parts'
+        // retry requests already occupy it).
+        auto countRequestsFor = [&]( const CID &wanted )
+        {
+            size_t count = 0;
+            for ( const auto &request : fake_graphsync_->requestLog() )
+            {
+                if ( request.second == wanted )
+                {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
         const auto node  = makeLeafNode( "inflight-payload" );
         const auto cid   = node->getCID();
         const auto peerA = makePeerId( 0xE5 );
@@ -342,7 +358,7 @@ namespace sgns::crdt
                                                           retry_result = dag_syncer_->getNode( cid );
                                                           retry_done   = true;
                                                       } ) );
-            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) >= 1; },
                                     std::chrono::milliseconds( 5000 ) ) )
                 << "peer skipped after an in-flight-blocked attempt - CID-failure suppression leaked";
             ASSERT_EQ( fake_graphsync_->requestLog().front().first.toBase58(), peerA.toBase58() );
@@ -383,10 +399,11 @@ namespace sgns::crdt
                                                            retry2_done   = true;
                                                        } ) );
             ASSERT_TRUE( waitUntil(
-                [&]() { return fake_graphsync_->requestLog().size() >= 2; },
+                [&]() { return countRequestsFor( cid2 ) >= 2; },
                 std::chrono::milliseconds( 5000 ) ) )
                 << "rejected peer was skipped on retry - blame leaked from the rejection path";
-            ASSERT_EQ( fake_graphsync_->requestLog().at( 1 ).first.toBase58(), peerC.toBase58() );
+            const auto cid2_requests = fake_graphsync_->requestLog();
+            ASSERT_EQ( cid2_requests.back().first.toBase58(), peerC.toBase58() );
             fake_graphsync_->deliverBlock( cid2, node2->serialize() );
             fake_graphsync_->completeRequest( cid2 );
             ASSERT_TRUE( waitUntil( [&]() { return retry2_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
@@ -407,7 +424,7 @@ namespace sgns::crdt
                                                             midwait_result = dag_syncer_->getNode( cid3 );
                                                             midwait_done   = true;
                                                         } ) );
-            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 3; },
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid3 ) >= 1; },
                                     std::chrono::milliseconds( 5000 ) ) );
             // The request is accepted and tracked IN_PROGRESS; the terminal
             // rejection notify now fires while the tracked entry lives -
@@ -659,6 +676,12 @@ namespace sgns::crdt
     // targeted. Sequenced last: it pays one real 20 s budget expiry
     // (Pitfall 6, documented and accepted - kTotalFetchTimeout is a
     // file-local production constant with no test override).
+    //
+    // Blacklist timing note: a pre-existing (expired) entry on the arming
+    // peer makes the credit's ever_connected flip observable. IsOnBlackList
+    // bumps the entry timestamp on every EXPIRED check, so consecutive
+    // checks must sit > the flat override apart; the 150 ms sleeps below
+    // hold both gaps deterministically above the guard's 100 ms.
     TEST_F( GraphsyncDAGSyncerTest, ZombieLateDeliveryCreditsArmingPeer )
     {
         const auto node = makeLeafNode( "zombie-payload" );
@@ -677,6 +700,8 @@ namespace sgns::crdt
         ASSERT_TRUE( waitUntil( [&]() { return !dag_syncer_->IsOnBlackList( arming_peer ); },
                                 std::chrono::milliseconds( 5000 ) ) )
             << "blacklist entry never expired under the flat test backoff";
+        // Past the expiry-bump the passing poll just wrote.
+        std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
 
         std::atomic<bool>                    first_done{ false };
         boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> first_result;
@@ -723,20 +748,27 @@ namespace sgns::crdt
         // The retry never dialed anyone: only the arming request exists.
         ASSERT_EQ( fake_graphsync_->requestLog().size(), 1 );
 
+        // Past the arming peer's blacklist-gate bump from the retry walk.
+        std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+
         // The late zombie delivery: credit lands on the ARMING peer - the
         // entry survived the abandonment (ATTR-01's whole point).
         fake_graphsync_->deliverBlock( cid, node->serialize() );
         ASSERT_TRUE( dag_syncer_->GetNodeWithoutRequest( cid ).has_value() );
 
         const auto stats = dag_syncer_->GetPeerStatsSnapshot();
-        // Registry keys: arming peer = 0, retry peer = 1.
-        ASSERT_EQ( stats.size(), 2 );
+        // Registry keys: arming peer = 0; the retry peer never reached dial
+        // bookkeeping (the pre-check returns before it), so NO entry for it.
+        ASSERT_EQ( stats.size(), 1 );
         EXPECT_EQ( stats.at( 0 ).dial_attempts, 1 );
         EXPECT_EQ( stats.at( 0 ).blocks_served, 1 ) << "late zombie delivery did not credit the arming peer";
-        EXPECT_EQ( stats.at( 1 ).blocks_served, 0 ) << "the retry target was credited without serving";
 
         const auto arming_snapshot = dag_syncer_->GetBlacklistSnapshot( arming_peer );
         EXPECT_TRUE( arming_snapshot.ever_connected ) << "credit did not flip ever_connected on the arming peer";
         EXPECT_EQ( arming_snapshot.failures, 0 );
+        // The never-dialed retry peer keeps its default state.
+        const auto retry_snapshot = dag_syncer_->GetBlacklistSnapshot( retry_peer );
+        EXPECT_EQ( retry_snapshot.failures, 0 );
+        EXPECT_FALSE( retry_snapshot.ever_connected );
     }
 } // namespace sgns::crdt

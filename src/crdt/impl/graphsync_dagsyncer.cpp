@@ -357,6 +357,25 @@ namespace sgns::crdt
                 auto state_result = graphsync_->getRequestState( cid );
                 if ( !state_result )
                 {
+                    // D-01 (Pitfall 1): a request the vendored layer REJECTED
+                    // (one-in-flight guard, canSendRequest) was never dialed.
+                    // The rejection arrives as an async RS_REJECTED_LOCALLY
+                    // notify that leaves NO tracked entry - exactly this
+                    // state-miss - so consult the request status BEFORE any
+                    // blame call: fail fast with the in-flight-blocked
+                    // counter (D-02/D-03), no BlackListPeer, no
+                    // RecordCIDFailure.
+                    if ( auto status = GetRequestStatus( cid );
+                         status && *status == ResponseStatusCode::RS_REJECTED_LOCALLY )
+                    {
+                        logger_->debug(
+                            "Request for CID {} was rejected locally without a dial - failing fast without peer "
+                            "blame",
+                            cid.toString().value() );
+                        RecordInFlightBlocked();
+                        ClearRequestStatus( cid );
+                        return outcome::failure( Error::IN_FLIGHT_BLOCKED );
+                    }
                     // Request not found - This could indicate a failure, but it's also possible it just got cleaned up,
                     // so check cache or storage to see if we have the block.
                     if ( auto result = GrabCIDBlock( cid ) )
@@ -473,6 +492,25 @@ namespace sgns::crdt
                     }
                     case Graphsync::RequestState::IN_PROGRESS:
                     {
+                        // D-01 mid-wait rejection observation (Pitfall 1): a
+                        // rejection notify can arrive while the vendored
+                        // layer still tracks the request IN_PROGRESS (e.g.
+                        // stop()-driven cancellation cancels at the network
+                        // layer without removing the tracked entry). Exit at
+                        // once without peer blame, counted by the
+                        // in-flight-blocked counter - never spin to the
+                        // budget on a request the vendored layer already
+                        // refused.
+                        if ( auto status = GetRequestStatus( cid );
+                             status && *status == ResponseStatusCode::RS_REJECTED_LOCALLY )
+                        {
+                            logger_->debug(
+                                "Request for CID {} rejected mid-wait - failing fast without peer blame",
+                                cid.toString().value() );
+                            RecordInFlightBlocked();
+                            ClearRequestStatus( cid );
+                            return outcome::failure( Error::IN_FLIGHT_BLOCKED );
+                        }
                         // Still in progress, keep waiting
                         ++in_progress_checks;
                         const auto now = std::chrono::steady_clock::now();
