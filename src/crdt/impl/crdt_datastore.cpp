@@ -830,6 +830,24 @@ namespace sgns::crdt
         logger_            = options_->logger;
         numberOfDagWorkers = options_->numWorkers;
 
+        // Sync-health rollup gate seed (OBS-01/D-06): the FIRST rollup fires
+        // at construction + kSyncHealthRollupInterval, never on the first
+        // worker tick (no zero-data startup rollup line). The clock is the
+        // dagsyncer's single injected time authority, reached through the
+        // same typed cast the worker loop's gate uses (dagSyncer_ is the
+        // abstract DAGSyncer; the Graphsync-specific accessors are not
+        // virtuals on the shared interface by design - a use-site downcast
+        // is the smaller mechanism than leaking skip counters and the
+        // injected clock into every DAGSyncer implementor). A null cast
+        // (CustomDagSyncer fixtures) leaves the default epoch, which is
+        // never consulted because the gate sits inside the same null guard.
+        // The constructor runs before New launches the worker threads, so
+        // the plain-member write happens-before worker start.
+        if ( auto graphsync_syncer = std::dynamic_pointer_cast<GraphsyncDAGSyncer>( dagSyncer_ ) )
+        {
+            last_rollup_ = graphsync_syncer->GetSteadyClockNow();
+        }
+
         heads_ = std::make_shared<CrdtHeads>( dataStore_, aKey.ChildString( std::string( headsNamespace_ ) ) );
 
         size_t   numberOfHeads = 0;
@@ -1189,7 +1207,7 @@ namespace sgns::crdt
         auto root_job_result = CreateRootJob( aCid );
         if ( root_job_result.has_failure() )
         {
-            MarkJobFailed( aCid );
+            MarkJobFailed( aCid, root_job_result.error() );
             return root_job_result.as_failure();
         }
         logger_->debug( "{}: root job created for root CID {}", __func__, aCid.toString().value() );
@@ -1197,7 +1215,7 @@ namespace sgns::crdt
         auto links_result = GetLinksToFetch( root_job_result.value() );
         if ( links_result.has_failure() )
         {
-            MarkJobFailed( aCid );
+            MarkJobFailed( aCid, links_result.error() );
             return links_result.as_failure();
         }
         logger_->debug( "{}: {} link(s) discovered for root CID {}",
@@ -1208,7 +1226,7 @@ namespace sgns::crdt
         auto fetch_result = FetchNodes( root_job_result.value(), links_result.value() );
         if ( fetch_result.has_failure() )
         {
-            MarkJobFailed( aCid );
+            MarkJobFailed( aCid, fetch_result.error() );
             return fetch_result.as_failure();
         }
         logger_->debug( "{}: fetch complete for root CID {}", __func__, aCid.toString().value() );
@@ -2156,18 +2174,19 @@ namespace sgns::crdt
         }
     }
 
-    void CrdtDatastore::MarkJobFailed( const CID &cid )
+    void CrdtDatastore::MarkJobFailed( const CID &cid, std::error_code reason )
     {
         {
             std::lock_guard lock( dagWorkerMutex_ );
             // Only external root jobs reach MarkJobFailed (HandleRootCIDBlock).
-            MarkJobFailedLocked( cid, /*schedule_retry=*/true );
+            MarkJobFailedLocked( cid, /*schedule_retry=*/true, reason );
         }
         dagWorkerCv_.notify_all();
     }
 
-    void CrdtDatastore::MarkJobFailedLocked( const CID &cid, bool schedule_retry )
+    void CrdtDatastore::MarkJobFailedLocked( const CID &cid, bool schedule_retry, std::error_code reason )
     {
+        (void) reason; // reason capture (OBS-02) lands with the GREEN commit
         pending_jobs_[cid] = JobStatus::FAILED;
         if ( schedule_retry )
         {
@@ -2352,6 +2371,13 @@ namespace sgns::crdt
             return it->second;
         }
         return outcome::failure( boost::system::error_code{} );
+    }
+
+    CrdtDatastore::SyncHealth CrdtDatastore::GetSyncHealth()
+    {
+        // Minimal API surface (RED): the aggregate implementation lands with
+        // the GREEN commit.
+        return SyncHealth{};
     }
 
     outcome::result<void> CrdtDatastore::PrintDAG()
