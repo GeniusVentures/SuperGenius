@@ -332,11 +332,14 @@ namespace sgns::crdt
         ///        peer with zero real-time waits. The serve's request is
         ///        armed and held IN_PROGRESS first (its dial gate passes
         ///        before the failure blacklists the peer); the dial
-        ///        failure lands on a different CID; the held request then
-        ///        completes via the loop-side credit path
-        ///        (setRequestState(COMPLETED) with no terminal notify -
-        ///        that path has no blacklist gate), so the serve still
-        ///        credits and the cache-grab success resets the blacklist.
+        ///        failure lands on a different CID; the serve block is
+        ///        then delivered while the request is still held - the
+        ///        io-thread callback credits the arming peer (no admission
+        ///        re-check since the CR-01 fix, so a just-blacklisted
+        ///        arming peer still receives its serve credit) - and the
+        ///        held request completes via setRequestState(COMPLETED),
+        ///        whose cache-grab success resets the blacklist for later
+        ///        fetch cycles.
         /// @note The SC#3 ordering seed: dial_failures is recorded BEFORE
         ///       the serve, so a serve that zeroed failure history would
         ///       be caught by the caller's snapshot assertions.
@@ -367,15 +370,19 @@ namespace sgns::crdt
                 const auto failed = failConnectionFromPeer( fail_node, peer, fail_port );
                 EXPECT_TRUE( failed.has_failure() );
 
-                // 3. Deliver the serve block: stored, but the io-thread
-                //    credit is skipped (the peer is blacklisted right
-                //    now) - the loop-side credit below must count it.
+                // 3. Deliver the serve block: the io-thread callback
+                //    credits the arming peer and tears the entry down
+                //    post-credit (no admission re-check since the CR-01
+                //    fix - the just-blacklisted arming peer still receives
+                //    its serve credit; net behavior identical to the old
+                //    loop-side credit).
                 fake_graphsync_->deliverBlock( serve_cid, serve_node->serialize() );
 
                 // 4. Complete WITHOUT a terminal notify: the COMPLETED
-                //    branch credits the arming peer (no blacklist gate on
-                //    the loop-side credit) and the cache-grab success
-                //    resets the blacklist for later fetch cycles.
+                //    branch's armed-lookup miss (the callback already tore
+                //    the entry down) keeps blocks_served == 1 - no second
+                //    credit - and the cache-grab success resets the
+                //    blacklist for later fetch cycles.
                 fake_graphsync_->setRequestState( serve_cid, FakeGraphsync::RequestState::COMPLETED );
                 EXPECT_TRUE( waitUntil( [&]() { return serve_done.load(); }, std::chrono::milliseconds( 5000 ) ) )
                     << "held serve request never completed";
@@ -931,9 +938,12 @@ namespace sgns::crdt
 
         // Pre-existing blacklist entry so the serve's credit has something
         // to flip (RecordSuccessfulConnection is existing-entry-only);
-        // flat 100 ms override RAII-guarded, with the expiry-bump gaps held
-        // above it by the 150 ms sleeps (the IsOnBlackList expiry branch
-        // rewrites the timestamp on every expired check).
+        // flat 100 ms override RAII-guarded. The 150 ms sleep below paces
+        // ONLY the getNode ADMISSION gate (the IsOnBlackList expiry branch
+        // rewrites the timestamp on every expired check, so the sleep holds
+        // the renewed window past the override before the fetch starts);
+        // the delivery itself needs no pacing - the callback credit path
+        // carries no admission gate since the CR-01 fix.
         {
             BlacklistBackoffGuard backoff_guard( 100 );
             dag_syncer_->AddToBlackList( peer );
@@ -953,8 +963,10 @@ namespace sgns::crdt
                 ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
                                         std::chrono::milliseconds( 5000 ) ) );
                 ASSERT_EQ( fake_graphsync_->requestLog().front().first.toBase58(), peer.toBase58() );
-                // Past the fetch's blacklist-gate bump before the delivery.
-                std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+                // Deliver immediately - the old 150 ms sleep here paced the
+                // callback's removed admission re-check; the credit path
+                // has no gate since the CR-01 fix, so the block may land
+                // inside the fetch's renewed blacklist window.
                 fake_graphsync_->deliverBlock( cid, node->serialize() );
                 fake_graphsync_->completeRequest( cid );
                 ASSERT_TRUE( waitUntil( [&]() { return served_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
@@ -1062,8 +1074,12 @@ namespace sgns::crdt
     // Blacklist timing note: a pre-existing (expired) entry on the arming
     // peer makes the credit's ever_connected flip observable. IsOnBlackList
     // bumps the entry timestamp on every EXPIRED check, so consecutive
-    // checks must sit > the flat override apart; the 150 ms sleeps below
-    // hold both gaps deterministically above the guard's 100 ms.
+    // checks must sit > the flat override apart; the 150 ms sleep below
+    // holds the admission gap deterministically above the guard's 100 ms
+    // (it paces the getNode ADMISSION gate, which still renews on expiry).
+    // The late delivery itself needs no pacing: the callback credit path
+    // carries no admission gate since the CR-01 fix, so the block may land
+    // inside the retry walk's renewed blacklist window.
     TEST_F( GraphsyncDAGSyncerTest, ZombieLateDeliveryCreditsArmingPeer )
     {
         const auto node = makeLeafNode( "zombie-payload" );
@@ -1130,11 +1146,12 @@ namespace sgns::crdt
         // The retry never dialed anyone: only the arming request exists.
         ASSERT_EQ( fake_graphsync_->requestLog().size(), 1 );
 
-        // Past the arming peer's blacklist-gate bump from the retry walk.
-        std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
-
-        // The late zombie delivery: credit lands on the ARMING peer - the
-        // entry survived the abandonment (ATTR-01's whole point).
+        // The late zombie delivery, immediate - the old 150 ms sleep here
+        // paced the callback's removed admission re-check (the retry walk's
+        // expiry renewal had re-armed the window); the credit path has no
+        // gate since the CR-01 fix, so the block may land inside the renewed
+        // window. Credit lands on the ARMING peer - the entry survived the
+        // abandonment (ATTR-01's whole point).
         fake_graphsync_->deliverBlock( cid, node->serialize() );
         ASSERT_TRUE( dag_syncer_->GetNodeWithoutRequest( cid ).has_value() );
 

@@ -884,45 +884,54 @@ namespace sgns::crdt
             {
                 auto &[peerID, address] = peerEntryResult.value();
                 logger_->debug( "Seeing if peer {} has links to AddRoute", peerID.toBase58() );
-                if ( IsOnBlackList( peerID ) )
+
+                // Single admission gate (CR-01, 01-VERIFICATION gap 1): the
+                // blacklist admission gate applies ONCE, at peer-selection
+                // time in getNode - this armed entry exists only because
+                // that gate passed, and the vendored one-in-flight-per-CID
+                // guard makes the delivered block the answer to that
+                // admitted request. A delivery arriving inside a re-armed
+                // backoff window (the standard recovery path: the admission
+                // check's expiry renewal re-arms the window it just
+                // released) or a late zombie delivery after the worker
+                // exited still completes the FULL success transition below
+                // - the blacklist's role is dial admission, never post-hoc
+                // credit denial. The old second IsOnBlackList check here
+                // (whose debug-only branch carried the false "I don't
+                // think it should ever land here" assumption) dropped the
+                // credit, the child routes, and the post-credit teardown on
+                // exactly those deliveries.
+                RecordSuccessfulConnection( peerID );
+
+                // Clear any CID failure record for this peer and CID since they successfully provided it
+                ClearCIDFailure( peerID, cid );
+
+                // REL-01/OBS-01: the verification counter ships with the
+                // credit so serve events are observable from day one.
+                RecordPeerServed( armed->peer );
+
+                // ATTR-03: child routes to the ACTUAL serving peer (the
+                // registry-resolved entry), so subtree fetchability no
+                // longer depends on publisher dialability.
+                auto [links_to_fetch, _1] = TraverseCIDsLinks( *node.value() );
+                for ( const auto &[link_cid, _2] : links_to_fetch )
                 {
-                    //I don't think it should ever land here
-                    logger_->debug( "Peer {} was blacklisted", peerID.toBase58() );
+                    logger_->trace( "Adding route for peer {} and CID {}",
+                                    peerID.toBase58(),
+                                    link_cid.toString().value() );
+                    AddRoute( link_cid, peerID, address );
                 }
-                else
-                {
-                    RecordSuccessfulConnection( peerID );
 
-                    // Clear any CID failure record for this peer and CID since they successfully provided it
-                    ClearCIDFailure( peerID, cid );
-
-                    // REL-01/OBS-01: the verification counter ships with the
-                    // credit so serve events are observable from day one.
-                    RecordPeerServed( armed->peer );
-
-                    // ATTR-03: child routes to the ACTUAL serving peer (the
-                    // registry-resolved entry), so subtree fetchability no
-                    // longer depends on publisher dialability.
-                    auto [links_to_fetch, _1] = TraverseCIDsLinks( *node.value() );
-                    for ( const auto &[link_cid, _2] : links_to_fetch )
-                    {
-                        logger_->trace( "Adding route for peer {} and CID {}",
-                                        peerID.toBase58(),
-                                        link_cid.toString().value() );
-                        AddRoute( link_cid, peerID, address );
-                    }
-
-                    // Post-credit teardown (the success-terminal companion
-                    // of the RequestNode notify exception): the credit this
-                    // callback just recorded consumed the entry's purpose,
-                    // so remove it generation-matched NOW - otherwise the
-                    // getNode loop's COMPLETED branch would find it still
-                    // armed and record a SECOND loop-side serve credit for
-                    // the same block. Valid for this deployment's one-block-
-                    // per-request pattern (the AttributionEntry note);
-                    // selectors/batching would need re-validation.
-                    TeardownAttributionIfGeneration( cid, armed->generation );
-                }
+                // Post-credit teardown (the success-terminal companion
+                // of the RequestNode notify exception): the credit this
+                // callback just recorded consumed the entry's purpose,
+                // so remove it generation-matched NOW - otherwise the
+                // getNode loop's COMPLETED branch would find it still
+                // armed and record a SECOND loop-side serve credit for
+                // the same block. Valid for this deployment's one-block-
+                // per-request pattern (the AttributionEntry note);
+                // selectors/batching would need re-validation.
+                TeardownAttributionIfGeneration( cid, armed->generation );
             }
         }
     }
