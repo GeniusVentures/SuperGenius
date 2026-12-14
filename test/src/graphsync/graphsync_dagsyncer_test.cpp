@@ -26,6 +26,7 @@
 // the same ordering discipline globaldb_erase_test.cpp applies.
 #include <boost/asio/io_context.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -667,6 +668,188 @@ namespace sgns::crdt
                 EXPECT_EQ( request.first.toBase58(), serving_peer.toBase58() );
             }
         }
+    }
+
+    // ATTR-02: a never-dialable provider escalates the never-connected
+    // 10 s -> 30 min backoff ladder UNINTERRUPTED with no fabricated
+    // ever_connected - arithmetic assertions on the pure snapshot, never
+    // eyeballed. Pure-state test on the never-started form
+    // (crdt_erase_test.cpp's null graphsync/host construction): AddToBlackList
+    // and GetBlacklistSnapshot need no started graphsync. Also proves the
+    // snapshot accessor is side-effect-free (P13): repeated reads return
+    // byte-identical fields - unlike IsOnBlackList, whose expiry branch
+    // writes backoff_attempts and timestamp.
+    TEST_F( GraphsyncDAGSyncerTest, LadderEscalationNeverConnected )
+    {
+        // Never-started instance: in-memory datastore, null graphsync,
+        // null host (the 3-argument ctor form globaldb.cpp keeps using).
+        auto never_started = std::make_shared<GraphsyncDAGSyncer>(
+            std::make_shared<ipfs_lite::ipfs::InMemoryDatastore>(), nullptr, nullptr );
+        const auto peer = makePeerId( 0x88 );
+
+        // 10 blacklist events: the 9th reaches the cap (10000 * 2^8 =
+        // 2560000 > 1800000), the 10th pins it - the full series including
+        // the step exactly at the cap and one failure beyond it, with
+        // failures never resetting between consecutive events.
+        for ( uint64_t blacklist_events = 1; blacklist_events <= 10; ++blacklist_events )
+        {
+            never_started->AddToBlackList( peer );
+            const auto snapshot = never_started->GetBlacklistSnapshot( peer );
+            EXPECT_EQ( snapshot.failures, blacklist_events )
+                << "failures must escalate uninterrupted (event " << blacklist_events << ")";
+            const auto expected_backoff = std::min<uint64_t>( 10000ULL << ( blacklist_events - 1 ), 1800000ULL );
+            EXPECT_EQ( snapshot.backoff_timeout_ms, expected_backoff )
+                << "never-connected ladder broke at event " << blacklist_events;
+            EXPECT_FALSE( snapshot.ever_connected )
+                << "blacklisting alone must never fabricate ever_connected";
+        }
+
+        // Snapshot purity: repeated reads of a blacklisted entry are
+        // byte-identical across every field including backoff_attempts.
+        const auto read_one = never_started->GetBlacklistSnapshot( peer );
+        const auto read_two = never_started->GetBlacklistSnapshot( peer );
+        const auto read_three = never_started->GetBlacklistSnapshot( peer );
+        EXPECT_EQ( read_one.failures, 10 );
+        EXPECT_EQ( read_two.failures, 10 );
+        EXPECT_EQ( read_three.failures, 10 );
+        EXPECT_EQ( read_one.backoff_attempts, read_two.backoff_attempts );
+        EXPECT_EQ( read_two.backoff_attempts, read_three.backoff_attempts );
+        EXPECT_EQ( read_one.backoff_timeout_ms, read_two.backoff_timeout_ms );
+        EXPECT_EQ( read_two.backoff_timeout_ms, read_three.backoff_timeout_ms );
+        EXPECT_EQ( read_one.ever_connected, read_two.ever_connected );
+        EXPECT_EQ( read_two.ever_connected, read_three.ever_connected );
+    }
+
+    // ATTR-02: the ever-connected 5 s -> 30 s short ladder, entered only
+    // through real credit (an attributed serve that resets failures and
+    // flips ever_connected) - then escalating uninterrupted to its cap.
+    TEST_F( GraphsyncDAGSyncerTest, LadderEscalationEverConnected )
+    {
+        const auto node = makeLeafNode( "ever-connected-payload" );
+        const auto cid  = node->getCID();
+        const auto peer = makePeerId( 0x99 );
+        dag_syncer_->AddRoute( cid, peer, makeAddresses( 4414 ) );
+
+        // Pre-existing blacklist entry so the serve's credit has something
+        // to flip (RecordSuccessfulConnection is existing-entry-only);
+        // flat 100 ms override RAII-guarded, with the expiry-bump gaps held
+        // above it by the 150 ms sleeps (the IsOnBlackList expiry branch
+        // rewrites the timestamp on every expired check).
+        {
+            BlacklistBackoffGuard backoff_guard( 100 );
+            dag_syncer_->AddToBlackList( peer );
+            ASSERT_TRUE( waitUntil( [&]() { return !dag_syncer_->IsOnBlackList( peer ); },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+
+            // Credit through the fake: armed request + delivered block.
+            std::atomic<bool>                    served_done{ false };
+            boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> served_result;
+            {
+                ThreadJoinGuard join_guard( std::thread( [&]()
+                                                         {
+                                                             served_result = dag_syncer_->getNode( cid );
+                                                             served_done   = true;
+                                                         } ) );
+                ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+                                        std::chrono::milliseconds( 5000 ) ) );
+                ASSERT_EQ( fake_graphsync_->requestLog().front().first.toBase58(), peer.toBase58() );
+                // Past the fetch's blacklist-gate bump before the delivery.
+                std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+                fake_graphsync_->deliverBlock( cid, node->serialize() );
+                fake_graphsync_->completeRequest( cid );
+                ASSERT_TRUE( waitUntil( [&]() { return served_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+            }
+            ASSERT_TRUE( served_result.has_value() && served_result.value().has_value() );
+        }
+        // Guard released: the ladder assertions below use the PRODUCTION
+        // formula (no override).
+        const auto credited = dag_syncer_->GetBlacklistSnapshot( peer );
+        EXPECT_TRUE( credited.ever_connected ) << "the attributed serve did not flip ever_connected";
+        EXPECT_EQ( credited.failures, 0 ) << "the attributed serve did not reset failures";
+
+        // 5 blacklist events: the 4th reaches the short cap (5000 * 2^3 =
+        // 40000 > 30000), the 5th pins it, ever_connected stays true.
+        for ( uint64_t blacklist_events = 1; blacklist_events <= 5; ++blacklist_events )
+        {
+            dag_syncer_->AddToBlackList( peer );
+            const auto snapshot = dag_syncer_->GetBlacklistSnapshot( peer );
+            EXPECT_EQ( snapshot.failures, blacklist_events )
+                << "failures must escalate uninterrupted after the credit reset (event " << blacklist_events
+                << ")";
+            const auto expected_backoff = std::min<uint64_t>( 5000ULL << ( blacklist_events - 1 ), 30000ULL );
+            EXPECT_EQ( snapshot.backoff_timeout_ms, expected_backoff )
+                << "ever-connected ladder broke at event " << blacklist_events;
+            EXPECT_TRUE( snapshot.ever_connected );
+        }
+    }
+
+    // RS_TIMEOUT is deliberately excluded from connection-blacklisting
+    // (IsConnectionFailureStatus): a slow peer is NEVER banned for up to
+    // 30 minutes - slow peers are handled by the short CID-specific
+    // failure suppression instead. Regression pin for the allowlist.
+    TEST_F( GraphsyncDAGSyncerTest, RSTimeoutDoesNotBlacklist )
+    {
+        const auto node = makeLeafNode( "rstimeout-payload" );
+        const auto cid  = node->getCID();
+        const auto peer = makePeerId( 0xAA );
+        dag_syncer_->AddRoute( cid, peer, makeAddresses( 4415 ) );
+
+        std::atomic<bool>                    get_node_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> get_node_result;
+        {
+            ThreadJoinGuard join_guard( std::thread( [&]()
+                                                     {
+                                                         get_node_result = dag_syncer_->getNode( cid );
+                                                         get_node_done   = true;
+                                                     } ) );
+            ASSERT_TRUE( waitUntil( [&]() { return fake_graphsync_->requestLog().size() >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) );
+            // Terminal failure with the timeout status (content-class in
+            // the allowlist's eyes, not connection-class).
+            fake_graphsync_->failRequest( cid, FakeGraphsync::ResponseStatusCode::RS_TIMEOUT );
+            ASSERT_TRUE( waitUntil( [&]() { return get_node_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+        }
+        ASSERT_TRUE( get_node_result.has_value() && get_node_result.value().has_failure() );
+
+        // No blacklist entry at all for the timed-out peer.
+        const auto snapshot = dag_syncer_->GetBlacklistSnapshot( peer );
+        EXPECT_EQ( snapshot.failures, 0 );
+        EXPECT_FALSE( snapshot.ever_connected );
+        EXPECT_EQ( snapshot.backoff_attempts, 0 );
+
+        // The peer remains dialable immediately: a subsequent fetch of a
+        // DIFFERENT CID through the same peer issues a real request (the
+        // timeout recorded only a per-(peer, CID) suppression, which never
+        // blocks other CIDs).
+        const auto node2 = makeLeafNode( "rstimeout-dialable-payload" );
+        const auto cid2  = node2->getCID();
+        dag_syncer_->AddRoute( cid2, peer, makeAddresses( 4416 ) );
+
+        std::atomic<bool>                    retry_done{ false };
+        boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> retry_result;
+        {
+            ThreadJoinGuard retry_guard( std::thread( [&]()
+                                                      {
+                                                          retry_result = dag_syncer_->getNode( cid2 );
+                                                          retry_done   = true;
+                                                      } ) );
+            ASSERT_TRUE( waitUntil(
+                [&]() { return !fake_graphsync_->requestLog().empty()
+                                && fake_graphsync_->requestLog().back().second == cid2; },
+                std::chrono::milliseconds( 5000 ) ) )
+                << "peer was skipped after an RS_TIMEOUT failure - timeout blacklisted the peer";
+            ASSERT_EQ( fake_graphsync_->requestLog().back().first.toBase58(), peer.toBase58() );
+            fake_graphsync_->deliverBlock( cid2, node2->serialize() );
+            fake_graphsync_->completeRequest( cid2 );
+            ASSERT_TRUE( waitUntil( [&]() { return retry_done.load(); }, std::chrono::milliseconds( 5000 ) ) );
+        }
+        ASSERT_TRUE( retry_result.has_value() && retry_result.value().has_value() );
+
+        // Still no blacklist interaction from the successful re-dial.
+        const auto final_snapshot = dag_syncer_->GetBlacklistSnapshot( peer );
+        EXPECT_EQ( final_snapshot.failures, 0 );
+        EXPECT_FALSE( final_snapshot.ever_connected );
     }
 
     // SC#1/VEND-01 zombie window: the first fetch is abandoned at the REAL
