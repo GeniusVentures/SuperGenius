@@ -1,7 +1,8 @@
 /**
  * @file       graphsync_dagsyncer_test.cpp
  * @brief      Logic-level unit suite for the GraphsyncDAGSyncer attribution
- *             carry (dagsync-reliability plan 01-01).
+ *             carry (dagsync-reliability plan 01-01) plus the reliability-
+ *             statistics and advisory-ordering suites (plan 01-02).
  *
  * Fixture recipe (D-07 unit half, pubsub_graphsync_test.cpp:93-139 form):
  * one GossipPubSub per fixture supplies the real libp2p host StartSync
@@ -14,7 +15,10 @@
  * getNode runs synchronously on a worker thread while the test thread
  * scripts the fake (deliverBlock / failRequest / completeRequest) - the
  * scenario transitions themselves are deterministic, never real-network
- * waits; ASSERT_WAIT_FOR_CONDITION is used only for host startup.
+ * waits; ASSERT_WAIT_FOR_CONDITION is used only for host startup. The
+ * documented real-time exceptions: the plan 01 zombie budget expiry
+ * (~20 s) and the plan 02 sole-route suppression expiry (~4-5 s, the
+ * unfetchability guard) - both sequenced last in the file.
  */
 
 #include <chrono>
@@ -230,6 +234,154 @@ namespace sgns::crdt
         std::shared_ptr<ipfs_lite::ipfs::InMemoryDatastore>      datastore_;
         std::shared_ptr<FakeGraphsync>                           fake_graphsync_;
         std::shared_ptr<GraphsyncDAGSyncer>                      dag_syncer_;
+
+        /// @name Scenario-cycle helpers (plan 01-02)
+        /// Verified events are driven through the plan 01 seam (a fake
+        /// request = dial event, a fake delivery = serve event) with the
+        /// established thread + waitUntil idiom - scenario transitions
+        /// only, never decay/ladder state waits (P14).
+        ///@{
+        using NodePtr    = std::shared_ptr<ipfs_lite::ipld::IPLDNode>;
+        using NodeResult = outcome::result<NodePtr>;
+
+        /// Requests issued for @p cid so far. Multi-part scenarios count
+        /// per CID: earlier parts' retry requests already occupy the
+        /// global log (the plan 01-01 lesson).
+        size_t countRequestsFor( const CID &cid ) const
+        {
+            size_t count = 0;
+            for ( const auto &request : fake_graphsync_->requestLog() )
+            {
+                if ( request.second == cid )
+                {
+                    ++count;
+                }
+            }
+            return count;
+        }
+
+        /// Peers of every request issued for @p cid, in request order -
+        /// the ground truth the ordering assertions read.
+        std::vector<GraphsyncDAGSyncer::PeerId> requestPeersFor( const CID &cid ) const
+        {
+            std::vector<GraphsyncDAGSyncer::PeerId> peers;
+            for ( const auto &request : fake_graphsync_->requestLog() )
+            {
+                if ( request.second == cid )
+                {
+                    peers.push_back( request.first );
+                }
+            }
+            return peers;
+        }
+
+        /// @brief Full successful fetch cycle: route, getNode on a worker
+        ///        thread, delivered block, terminal completion.
+        /// @return the getNode result. The serve credit lands on the
+        ///         arming peer (blocks_served++, last_serve = the injected
+        ///         clock's current value).
+        NodeResult serveBlockFromPeer( const NodePtr                     &node,
+                                       const GraphsyncDAGSyncer::PeerId &peer,
+                                       uint16_t                          port )
+        {
+            const auto      cid = node->getCID();
+            dag_syncer_->AddRoute( cid, peer, makeAddresses( port ) );
+            std::atomic<bool>       done{ false };
+            boost::optional<NodeResult> result;
+            {
+                ThreadJoinGuard guard( std::thread( [&]() { result = dag_syncer_->getNode( cid ); done = true; } ) );
+                EXPECT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) >= 1; },
+                                        std::chrono::milliseconds( 5000 ) ) )
+                    << "serve cycle: request never issued";
+                fake_graphsync_->deliverBlock( cid, node->serialize() );
+                fake_graphsync_->completeRequest( cid );
+                EXPECT_TRUE( waitUntil( [&]() { return done.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                    << "serve cycle: getNode never returned";
+            }
+            return result.value();
+        }
+
+        /// @brief Full connection-failure cycle: route, getNode on a
+        ///        worker thread, terminal failure with a connection-class
+        ///        status (the blacklist + dial_failures path - a
+        ///        connection-class failure records NO CID suppression).
+        /// @return the getNode result.
+        NodeResult failConnectionFromPeer( const NodePtr                     &node,
+                                           const GraphsyncDAGSyncer::PeerId &peer,
+                                           uint16_t                          port )
+        {
+            const auto      cid = node->getCID();
+            dag_syncer_->AddRoute( cid, peer, makeAddresses( port ) );
+            std::atomic<bool>       done{ false };
+            boost::optional<NodeResult> result;
+            {
+                ThreadJoinGuard guard( std::thread( [&]() { result = dag_syncer_->getNode( cid ); done = true; } ) );
+                EXPECT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) >= 1; },
+                                        std::chrono::milliseconds( 5000 ) ) )
+                    << "failure cycle: request never issued";
+                fake_graphsync_->failRequest( cid, FakeGraphsync::ResponseStatusCode::RS_CANNOT_CONNECT );
+                EXPECT_TRUE( waitUntil( [&]() { return done.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                    << "failure cycle: getNode never returned";
+            }
+            return result.value();
+        }
+
+        /// @brief Seeds "one dial failure THEN one served block" on one
+        ///        peer with zero real-time waits. The serve's request is
+        ///        armed and held IN_PROGRESS first (its dial gate passes
+        ///        before the failure blacklists the peer); the dial
+        ///        failure lands on a different CID; the held request then
+        ///        completes via the loop-side credit path
+        ///        (setRequestState(COMPLETED) with no terminal notify -
+        ///        that path has no blacklist gate), so the serve still
+        ///        credits and the cache-grab success resets the blacklist.
+        /// @note The SC#3 ordering seed: dial_failures is recorded BEFORE
+        ///       the serve, so a serve that zeroed failure history would
+        ///       be caught by the caller's snapshot assertions.
+        void seedFailureThenServeOnSamePeer( const NodePtr                     &serve_node,
+                                             const NodePtr                     &fail_node,
+                                             const GraphsyncDAGSyncer::PeerId &peer,
+                                             uint16_t                          serve_port,
+                                             uint16_t                          fail_port )
+        {
+            const auto serve_cid = serve_node->getCID();
+            const auto fail_cid  = fail_node->getCID();
+            dag_syncer_->AddRoute( serve_cid, peer, makeAddresses( serve_port ) );
+            dag_syncer_->AddRoute( fail_cid, peer, makeAddresses( fail_port ) );
+
+            // 1. Arm the serve request (its gate passes: no failure yet).
+            std::atomic<bool>       serve_done{ false };
+            boost::optional<NodeResult> serve_result;
+            {
+                ThreadJoinGuard serve_guard(
+                    std::thread( [&]() { serve_result = dag_syncer_->getNode( serve_cid ); serve_done = true; } ) );
+                EXPECT_TRUE( waitUntil( [&]() { return countRequestsFor( serve_cid ) >= 1; },
+                                        std::chrono::milliseconds( 5000 ) ) )
+                    << "serve request never issued";
+
+                // 2. The dial failure on a different CID: dial_failures=1
+                //    and a blacklist entry, while the serve request stays
+                //    armed and held.
+                const auto failed = failConnectionFromPeer( fail_node, peer, fail_port );
+                EXPECT_TRUE( failed.has_failure() );
+
+                // 3. Deliver the serve block: stored, but the io-thread
+                //    credit is skipped (the peer is blacklisted right
+                //    now) - the loop-side credit below must count it.
+                fake_graphsync_->deliverBlock( serve_cid, serve_node->serialize() );
+
+                // 4. Complete WITHOUT a terminal notify: the COMPLETED
+                //    branch credits the arming peer (no blacklist gate on
+                //    the loop-side credit) and the cache-grab success
+                //    resets the blacklist for later fetch cycles.
+                fake_graphsync_->setRequestState( serve_cid, FakeGraphsync::RequestState::COMPLETED );
+                EXPECT_TRUE( waitUntil( [&]() { return serve_done.load(); }, std::chrono::milliseconds( 5000 ) ) )
+                    << "held serve request never completed";
+            }
+            EXPECT_TRUE( serve_result.has_value() && serve_result.value().has_value() )
+                << "the seeded serve fetch must return its block";
+        }
+        ///@}
     };
 
     // Tracer (plan 01-01 Task 1): armed request -> served block -> credit on
@@ -953,5 +1105,210 @@ namespace sgns::crdt
         const auto retry_snapshot = dag_syncer_->GetBlacklistSnapshot( retry_peer );
         EXPECT_EQ( retry_snapshot.failures, 0 );
         EXPECT_FALSE( retry_snapshot.ever_connected );
+    }
+
+    // REL-01 (SC#3, P4): routes are discovery, not serving capability - the
+    // pubsub-announcement analog (AddRoute) never creates or alters a stats
+    // entry, before or after other peers accumulate verified history.
+    TEST_F( GraphsyncDAGSyncerTest, AnnouncementDoesNotTouchStats )
+    {
+        const auto fresh_peer = makePeerId( 0xB5 );
+        const auto other_peer = makePeerId( 0xB6 );
+
+        // N announcements for the fresh peer (distinct CIDs, the announced
+        // shape a pubsub broadcast produces).
+        for ( uint8_t announcement = 0; announcement < 3; ++announcement )
+        {
+            const auto announced_cid = makeLeafNode( "announce-" + std::to_string( announcement ) )->getCID();
+            dag_syncer_->AddRoute( announced_cid, fresh_peer, makeAddresses( 4494 ) );
+        }
+        EXPECT_TRUE( dag_syncer_->GetPeerStatsSnapshot().empty() )
+            << "AddRoute (announcement) created a stats entry";
+
+        // A verified event on a DIFFERENT peer creates that peer's entry -
+        // and only that peer's.
+        ASSERT_TRUE(
+            serveBlockFromPeer( makeLeafNode( "announce-serve-payload" ), other_peer, 4495 ).has_value() );
+        {
+            const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+            ASSERT_EQ( stats.size(), 1 );
+            EXPECT_EQ( stats.begin()->first, 1 ) << "the entry belongs to the served peer, not the announced peer";
+            EXPECT_EQ( stats.begin()->second.dial_attempts, 1 );
+            EXPECT_EQ( stats.begin()->second.blocks_served, 1 );
+            EXPECT_EQ( stats.begin()->second.dial_failures, 0 );
+        }
+
+        // More announcements: the fresh peer STILL has no entry and the
+        // served peer's entry is unchanged.
+        const auto more_cid = makeLeafNode( "announce-more-payload" )->getCID();
+        dag_syncer_->AddRoute( more_cid, fresh_peer, makeAddresses( 4496 ) );
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 1 );
+        EXPECT_EQ( stats.begin()->first, 1 );
+        EXPECT_EQ( stats.begin()->second.dial_attempts, 1 );
+        EXPECT_EQ( stats.begin()->second.blocks_served, 1 );
+        EXPECT_EQ( stats.begin()->second.dial_failures, 0 );
+    }
+
+    // REL-01 (P6 asymmetry fix): a peer's FIRST verified event creates its
+    // stats entry - here a fake-issued request (RecordPeerDialAttempt level)
+    // on a fresh peer, with the other counters zeroed.
+    TEST_F( GraphsyncDAGSyncerTest, FirstEventCreatesStatsEntry )
+    {
+        const auto node = makeLeafNode( "first-event-payload" );
+        const auto cid  = node->getCID();
+        const auto peer = makePeerId( 0xB7 );
+        dag_syncer_->AddRoute( cid, peer, makeAddresses( 4497 ) );
+
+        std::atomic<bool>       done{ false };
+        boost::optional<NodeResult> result;
+        {
+            ThreadJoinGuard guard( std::thread( [&]() { result = dag_syncer_->getNode( cid ); done = true; } ) );
+            // The FIRST verified event: the request issuance itself.
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "request never issued";
+            {
+                const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+                ASSERT_EQ( stats.size(), 1 ) << "the first verified event must create the entry (P6 asymmetry fix)";
+                EXPECT_EQ( stats.begin()->first, 0 );
+                EXPECT_EQ( stats.begin()->second.dial_attempts, 1 );
+                EXPECT_EQ( stats.begin()->second.dial_failures, 0 );
+                EXPECT_EQ( stats.begin()->second.blocks_served, 0 );
+            }
+            // Terminal completion with no delivered block: the entry keeps
+            // its first-event shape (no dial failure counted - only a
+            // per-CID suppression, which never touches the stats table).
+            fake_graphsync_->completeRequest( cid );
+        }
+        ASSERT_TRUE( result.has_value() && result.value().has_failure() );
+
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 1 );
+        EXPECT_EQ( stats.begin()->second.dial_attempts, 1 );
+        EXPECT_EQ( stats.begin()->second.dial_failures, 0 );
+        EXPECT_EQ( stats.begin()->second.blocks_served, 0 );
+    }
+
+    // REL-01 (SC#3, D-06): decay is lazy on-read and fully deterministic
+    // under the injected clock - a mixed peer (one failure, one serve, equal
+    // weight) scores exactly 0.5, and as the ManualClock advances toward and
+    // past the idle horizon the stale failure decays while the re-observed
+    // serve stays fresh, so the score rises monotonically. No wall-clock
+    // waits anywhere: every timestamp comes from the ManualClock.
+    TEST_F( GraphsyncDAGSyncerTest, StatsDecayMonotonicUnderManualClock )
+    {
+        const auto serve_node = makeLeafNode( "decay-serve-payload" );
+        const auto fail_node  = makeLeafNode( "decay-fail-payload" );
+        const auto peer       = makePeerId( 0xB1 );
+        seedFailureThenServeOnSamePeer( serve_node, fail_node, peer, 4471, 4472 );
+        // Registry key 0: the first AddRoute inside the seed helper.
+        const GraphsyncDAGSyncer::PeerKey peer_key = 0;
+
+        // One dial failure and one served block, both at the frozen clock:
+        // equal weight -> exactly 0.5.
+        EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( peer_key ), 0.5 );
+
+        // Decay steps: each advances the clock a quarter horizon, then
+        // re-serves the peer AT the current clock so last_serve stays
+        // fresh while last_dial_failure ages - the failure's decayed
+        // weight shrinks, the serve's accumulates.
+        double       previous_score = 0.5;
+        size_t       strict_rises   = 0;
+        const auto   quarter        = GraphsyncDAGSyncer::kStatsIdleHorizon / 4;
+        for ( int step = 1; step <= 5; ++step )
+        {
+            clock_.advance( quarter );
+            const auto step_node = makeLeafNode( "decay-step-" + std::to_string( step ) );
+            ASSERT_TRUE( serveBlockFromPeer( step_node, peer, 4471 ).has_value() )
+                << "re-serve cycle failed at decay step " << step;
+            const double score = dag_syncer_->ReliabilityScore( peer_key );
+            EXPECT_GE( score, previous_score ) << "score regressed at decay step " << step;
+            if ( score > previous_score )
+            {
+                ++strict_rises;
+            }
+            previous_score = score;
+        }
+        EXPECT_GE( strict_rises, 1 ) << "score never rose while the stale failure decayed";
+        EXPECT_GT( previous_score, 0.5 ) << "the decayed failure never outweighed the fresh serve";
+    }
+
+    // REL-01 (D-04/D-05): stats-only idle retention. An entry with no
+    // verified event past kStatsIdleHorizon is dropped by SweepStaleStats
+    // (routing_ and peer_registry_ untouched); an entry refreshed inside the
+    // horizon survives the same sweep.
+    TEST_F( GraphsyncDAGSyncerTest, IdleEntryReapedPastHorizon )
+    {
+        const auto peer_x = makePeerId( 0xB2 );
+        const auto peer_y = makePeerId( 0xB3 );
+
+        // Two entries at the frozen clock (registry keys 0 and 1).
+        ASSERT_TRUE( serveBlockFromPeer( makeLeafNode( "idle-x-payload" ), peer_x, 4481 ).has_value() );
+        ASSERT_TRUE( serveBlockFromPeer( makeLeafNode( "idle-y-payload" ), peer_y, 4482 ).has_value() );
+        ASSERT_EQ( dag_syncer_->GetPeerStatsSnapshot().size(), 2 );
+
+        // Advance 2/3 of the horizon (30 min: inside), refresh Y's entry.
+        clock_.advance( GraphsyncDAGSyncer::kStatsIdleHorizon * 2 / 3 );
+        ASSERT_TRUE(
+            serveBlockFromPeer( makeLeafNode( "idle-y-refresh-payload" ), peer_y, 4483 ).has_value() );
+
+        // Another 30 min: X is now idle 60 min (past the 45 min horizon),
+        // Y's refresh is 30 min old (inside it).
+        clock_.advance( GraphsyncDAGSyncer::kStatsIdleHorizon * 2 / 3 );
+        dag_syncer_->SweepStaleStats();
+
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 1 ) << "the sweep must drop exactly the stale entry";
+        EXPECT_EQ( stats.begin()->first, 1 ) << "the surviving entry must be the refreshed one (peer Y)";
+        EXPECT_EQ( stats.begin()->second.blocks_served, 2 ) << "the refreshed entry lost its history";
+    }
+
+    // REL-01 (SC#3): a successful connection does NOT zero a peer's failure
+    // history - RecordPeerServed bumps blocks_served only, so dial_failures
+    // survives alongside the serve credit.
+    TEST_F( GraphsyncDAGSyncerTest, SuccessDoesNotZeroFailureHistory )
+    {
+        const auto peer = makePeerId( 0xB4 );
+        seedFailureThenServeOnSamePeer(
+            makeLeafNode( "sz-serve-payload" ), makeLeafNode( "sz-fail-payload" ), peer, 4491, 4492 );
+
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 1 );
+        const auto &peer_stats = stats.at( 0 );
+        EXPECT_EQ( peer_stats.dial_failures, 1 )
+            << "a successful serve zeroed the failure history (SC#3)";
+        EXPECT_EQ( peer_stats.blocks_served, 1 );
+        EXPECT_EQ( peer_stats.dial_attempts, 2 ) << "both the serve request and the failure request dialed the peer";
+    }
+
+    // REL-01 (SC#3): neutral-mid ranking semantics. A peer with no history
+    // has NO entry and scores exactly 0.5 without creating one (reads are
+    // pure); an all-zero entry also scores 0.5; a failures-only peer scores
+    // 0.0 (below every unknown); a serves-only peer scores 1.0 (above every
+    // unknown).
+    TEST_F( GraphsyncDAGSyncerTest, NoHistoryPeerRanksNeutralMid )
+    {
+        // No entry: neutral-mid, and the read is pure (no entry created).
+        EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 998 ), 0.5 );
+        EXPECT_TRUE( dag_syncer_->GetPeerStatsSnapshot().empty() ) << "a score read created an entry";
+
+        // All-zero counters: also neutral-mid. No public surface creates
+        // an all-zero entry, so seed one directly through the test
+        // friendship - the read purity is what this case pins.
+        dag_syncer_->peer_stats_[999] = GraphsyncDAGSyncer::PeerReliabilityStats{};
+        EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 999 ), 0.5 );
+
+        // Failures-only (registry key 0): exactly 0.0 - below every unknown.
+        const auto bad_peer = makePeerId( 0xB8 );
+        const auto bad = failConnectionFromPeer( makeLeafNode( "neutral-bad-payload" ), bad_peer, 4498 );
+        ASSERT_TRUE( bad.has_failure() );
+        EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 0 ), 0.0 );
+
+        // Serves-only (registry key 1): exactly 1.0 - above every unknown.
+        const auto good_peer = makePeerId( 0xB9 );
+        ASSERT_TRUE(
+            serveBlockFromPeer( makeLeafNode( "neutral-good-payload" ), good_peer, 4499 ).has_value() );
+        EXPECT_DOUBLE_EQ( dag_syncer_->ReliabilityScore( 1 ), 1.0 );
     }
 } // namespace sgns::crdt
