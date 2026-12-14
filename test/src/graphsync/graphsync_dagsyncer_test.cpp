@@ -2,7 +2,8 @@
  * @file       graphsync_dagsyncer_test.cpp
  * @brief      Logic-level unit suite for the GraphsyncDAGSyncer attribution
  *             carry (dagsync-reliability plan 01-01) plus the reliability-
- *             statistics and advisory-ordering suites (plan 01-02).
+ *             statistics and advisory-ordering suites (plan 01-02) and the
+ *             job-level observability terminals (plan 01-03).
  *
  * Fixture recipe (D-07 unit half, pubsub_graphsync_test.cpp:93-139 form):
  * one GossipPubSub per fixture supplies the real libp2p host StartSync
@@ -531,7 +532,7 @@ namespace sgns::crdt
         const auto snapshot_a = dag_syncer_->GetBlacklistSnapshot( peerA );
         EXPECT_EQ( snapshot_a.failures, 0 );
         EXPECT_FALSE( snapshot_a.ever_connected );
-        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 1 );
+        EXPECT_EQ( dag_syncer_->GetSkipCounters().in_flight_blocked, 1 );
 
         // The blocked attempt left no CID-failure suppression: once the
         // in-flight state clears, the peer is attempted again.
@@ -568,7 +569,7 @@ namespace sgns::crdt
         EXPECT_TRUE( rejected.error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED )
             << "rejected request blamed/failed over instead of failing fast: "
             << rejected.error().message();
-        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 2 );
+        EXPECT_EQ( dag_syncer_->GetSkipCounters().in_flight_blocked, 2 );
         // No blacklist entry and no CID-failure record for the never-dialed peer.
         const auto snapshot_c = dag_syncer_->GetBlacklistSnapshot( peerC );
         EXPECT_EQ( snapshot_c.failures, 0 );
@@ -623,7 +624,7 @@ namespace sgns::crdt
         }
         ASSERT_TRUE( midwait_result.has_value() && midwait_result.value().has_failure() );
         EXPECT_TRUE( midwait_result.value().error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED );
-        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 3 );
+        EXPECT_EQ( dag_syncer_->GetSkipCounters().in_flight_blocked, 3 );
         const auto snapshot_d = dag_syncer_->GetBlacklistSnapshot( peerD );
         EXPECT_EQ( snapshot_d.failures, 0 );
         EXPECT_FALSE( snapshot_d.ever_connected );
@@ -1112,7 +1113,7 @@ namespace sgns::crdt
         }
         ASSERT_TRUE( retry_result.has_value() && retry_result.value().has_failure() );
         EXPECT_TRUE( retry_result.value().error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED );
-        EXPECT_EQ( dag_syncer_->GetSkipReasonCounters().in_flight_blocked, 1 );
+        EXPECT_EQ( dag_syncer_->GetSkipCounters().in_flight_blocked, 1 );
         // The retry never dialed anyone: only the arming request exists.
         ASSERT_EQ( fake_graphsync_->requestLog().size(), 1 );
 
@@ -1475,6 +1476,107 @@ namespace sgns::crdt
         EXPECT_LT( cidFailureSuppression(), failedRootRetryBaseDelay() )
             << "CID-suppression must release before the failed-root retry ladder re-attempts "
                "(see the CID_FAILURE_SUPPRESSION comment)";
+    }
+
+    // OBS-02/SC#5: a root nobody advertised and a root whose providers all
+    // proved dead are ADJACENT-BUT-DISTINCT terminals sharing the getNode
+    // terminal site. ROUTE_NOT_FOUND means zero route entries existed (the
+    // fetch never had a candidate to try); ALL_ROUTES_EXHAUSTED means routes
+    // existed and every candidate was skipped (here: connection-blacklisted)
+    // or failed. Both are counted in the job-level skip counters so failure
+    // accounting can aggregate them independently - the counter deltas are
+    // asserted independent, and the two error values must differ.
+    TEST_F( GraphsyncDAGSyncerTest, NoRouteDistinctFromAllRoutesExhausted )
+    {
+        // ---- Part 1: ZERO route entries -> ROUTE_NOT_FOUND + no_route only ----
+        const auto node_unrouted = makeLeafNode( "no-route-payload" );
+        const auto cid_unrouted  = node_unrouted->getCID(); // never routed anywhere
+
+        const auto before = dag_syncer_->GetSkipCounters();
+        const auto no_route = dag_syncer_->getNode( cid_unrouted );
+        ASSERT_TRUE( no_route.has_failure() );
+        EXPECT_TRUE( no_route.error() == GraphsyncDAGSyncer::Error::ROUTE_NOT_FOUND );
+
+        const auto after_no_route = dag_syncer_->GetSkipCounters();
+        EXPECT_EQ( after_no_route.no_route, before.no_route + 1 );
+        EXPECT_EQ( after_no_route.skipped_blacklist, before.skipped_blacklist );
+        EXPECT_EQ( after_no_route.skipped_cid_suppression, before.skipped_cid_suppression );
+        EXPECT_EQ( after_no_route.budget_exhausted, before.budget_exhausted );
+        EXPECT_EQ( after_no_route.in_flight_blocked, before.in_flight_blocked );
+        // No candidate existed to dial through: no request was ever issued.
+        EXPECT_TRUE( fake_graphsync_->requestLog().empty() );
+
+        // ---- Part 2: routes exist, every candidate connection-blacklisted
+        //      -> ALL_ROUTES_EXHAUSTED + the skipped-blacklist counter ----
+        const auto node_routed = makeLeafNode( "all-routes-exhausted-payload" );
+        const auto cid_routed  = node_routed->getCID();
+        const auto dead_peer_a = makePeerId( 0xF1 );
+        const auto dead_peer_b = makePeerId( 0xF2 );
+        dag_syncer_->AddRoute( cid_routed, dead_peer_a, makeAddresses( 4417 ) );
+        dag_syncer_->AddRoute( cid_routed, dead_peer_b, makeAddresses( 4418 ) );
+        // Production never-connected backoff (10 s base on the first
+        // failure) holds both entries live for the whole test - no guard
+        // or clock scripting needed for the skip gates.
+        dag_syncer_->AddToBlackList( dead_peer_a );
+        dag_syncer_->AddToBlackList( dead_peer_b );
+
+        const auto exhausted = dag_syncer_->getNode( cid_routed );
+        ASSERT_TRUE( exhausted.has_failure() );
+        EXPECT_TRUE( exhausted.error() == GraphsyncDAGSyncer::Error::ALL_ROUTES_EXHAUSTED )
+            << "routes existed but every candidate was skipped - must not report ROUTE_NOT_FOUND: "
+            << exhausted.error().message();
+
+        const auto after_exhausted = dag_syncer_->GetSkipCounters();
+        // Only Part 2's own class advanced: both candidates were skipped by
+        // the connection-blacklist gate.
+        EXPECT_EQ( after_exhausted.skipped_blacklist, before.skipped_blacklist + 2 );
+        EXPECT_EQ( after_exhausted.no_route, before.no_route + 1 )
+            << "the exhausted terminal must not double-count the no-route class";
+        EXPECT_EQ( after_exhausted.skipped_cid_suppression, before.skipped_cid_suppression );
+        EXPECT_EQ( after_exhausted.budget_exhausted, before.budget_exhausted );
+        EXPECT_EQ( after_exhausted.in_flight_blocked, before.in_flight_blocked );
+        // Every candidate was skipped before any dial: no request was issued.
+        EXPECT_TRUE( fake_graphsync_->requestLog().empty() );
+
+        // The two terminal reasons are distinct error values with distinct
+        // category strings (adjacent-but-distinct, OBS-02).
+        EXPECT_FALSE( no_route.error() == exhausted.error() );
+        EXPECT_NE( no_route.error().message(), exhausted.error().message() );
+    }
+
+    // D-03/OBS-02: the GetSkipCounters snapshot surfaces the in-flight-
+    // blocked count alongside the other four counters - the job-level
+    // aggregation surface the datastore's health snapshot consumes, so
+    // zombie frequency is measurable without log forensics.
+    TEST_F( GraphsyncDAGSyncerTest, InFlightBlockedSurfacesInJobAccounting )
+    {
+        const auto node = makeLeafNode( "inflight-accounting-payload" );
+        const auto cid  = node->getCID();
+        const auto peer = makePeerId( 0xE9 );
+        dag_syncer_->AddRoute( cid, peer, makeAddresses( 4419 ) );
+
+        const auto before = dag_syncer_->GetSkipCounters();
+        // Script an IN_PROGRESS zombie: the pre-check blocks before any
+        // dial (the one-in-flight guard shape, plan 01).
+        fake_graphsync_->setRequestState( cid, FakeGraphsync::RequestState::IN_PROGRESS );
+        const auto blocked = dag_syncer_->getNode( cid );
+        ASSERT_TRUE( blocked.has_failure() );
+        EXPECT_TRUE( blocked.error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED );
+
+        // The snapshot carries the incremented counter next to untouched
+        // sibling counters - one pure read of the whole accounting surface.
+        const auto counters = dag_syncer_->GetSkipCounters();
+        EXPECT_EQ( counters.in_flight_blocked, before.in_flight_blocked + 1 );
+        EXPECT_EQ( counters.no_route, before.no_route );
+        EXPECT_EQ( counters.skipped_blacklist, before.skipped_blacklist );
+        EXPECT_EQ( counters.skipped_cid_suppression, before.skipped_cid_suppression );
+        EXPECT_EQ( counters.budget_exhausted, before.budget_exhausted );
+
+        // The blocked attempt never dialed and never blamed (D-01/D-03).
+        EXPECT_TRUE( fake_graphsync_->requestLog().empty() );
+        const auto snapshot = dag_syncer_->GetBlacklistSnapshot( peer );
+        EXPECT_EQ( snapshot.failures, 0 );
+        EXPECT_FALSE( snapshot.ever_connected );
     }
 
     // REL-02 (SC#4, the unfetchability guard): a CID whose SOLE route is a
