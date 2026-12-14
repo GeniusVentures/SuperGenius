@@ -56,6 +56,10 @@ target_compile_definitions(crdt_test PRIVATE
 addtest(globaldb_integration_test
     globaldb_integration.cpp
     globaldb_erase_test.cpp
+    # dagsync-reliability plan 01-04: the multi-node fleet riding the same
+    # target - real GossipPubSub swarm scenarios asserted through the
+    # GlobalDB::GetDagSyncer snapshot accessors.
+    globaldb_reliability_test.cpp
 )
 
 

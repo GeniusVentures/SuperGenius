@@ -389,6 +389,16 @@ namespace sgns::crdt
 
         std::shared_ptr<crdt::CrdtDatastore> GetCRDTDataStore();
 
+        /** Observation accessor for the concrete DAG syncer (the
+        * GetCRDTDataStore precedent): the multi-node reliability fleet
+        * reads the attribution-era snapshot accessors
+        * (GetPeerStatsSnapshot / GetBlacklistSnapshot / GetSkipCounters)
+        * through it without re-deriving the GlobalDB wiring
+        * (io/scheduler/network/generator assembly).
+        * @return the concrete GraphsyncDAGSyncer (null only before Init)
+        */
+        std::shared_ptr<GraphsyncDAGSyncer> GetDagSyncer();
+
         outcome::result<std::vector<std::pair<std::string, base::Buffer>>> GetLocalDeltaKeyValues(
             const std::string &cid_string );
 

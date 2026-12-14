@@ -1051,6 +1051,11 @@ namespace sgns::crdt
         return ActiveCRDTDataStore();
     }
 
+    std::shared_ptr<GraphsyncDAGSyncer> GlobalDB::GetDagSyncer()
+    {
+        return m_dagSyncer;
+    }
+
     outcome::result<std::vector<std::pair<std::string, base::Buffer>>> GlobalDB::GetLocalDeltaKeyValues(
         const std::string &cid_string )
     {

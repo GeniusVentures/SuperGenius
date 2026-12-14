@@ -170,7 +170,24 @@ namespace sgns::crdt
                     // and fail-fast abort paths never reach here, so an
                     // abandoned (zombie) request keeps its entry and a late
                     // delivery still credits the arming peer (SC#1).
-                    if ( isTerminal( code ) )
+                    // Real-wire-order exception (found by the 01-04 fleet,
+                    // 2026-12-14): the vendored CLIENT processes a graphsync
+                    // message's responses BEFORE its data and defers block
+                    // delivery (peer_context.cpp onReaderEvent), so a
+                    // SUCCESS terminal (RS_FULL_CONTENT) notify arrives
+                    // BEFORE the block it announces. Tearing down on it
+                    // would orphan the arriving block's credit - the
+                    // fleet's blocks_served==0 failure mode. Success
+                    // terminals keep the entry armed: the block lands
+                    // moments later through BlockReceivedCallback (credit +
+                    // child routes, ATTR-01/ATTR-03), which tears the entry
+                    // down post-credit, and the getNode loop's COMPLETED
+                    // branch tears down any survivor after its own
+                    // loop-side credit attempt. FAILURE terminals keep the
+                    // immediate teardown - no block is coming for a dead
+                    // request, and a late unrelated delivery must not
+                    // credit the failed peer.
+                    if ( isTerminal( code ) && code != ResponseStatusCode::RS_FULL_CONTENT )
                     {
                         self->TeardownAttributionIfGeneration( root_cid, attribution_generation );
                     }
@@ -447,22 +464,31 @@ namespace sgns::crdt
                     {
                         // Loop-side served credit (VEND-01/OBS-01): when the
                         // attribution entry is still armed at the COMPLETED
-                        // observation, the io-thread callback has not credited
-                        // the arming peer (its terminal notify never reached
-                        // the progress callback) - credit it here so a served
-                        // block is never under-counted, then tear the entry
-                        // down (VEND-02 terminal observation). When the notify
-                        // already tore the entry down, this is a no-op and the
-                        // callback's credit is the only one (no double count).
-                        if ( auto armed = LookupAttribution( cid ) )
-                        {
-                            RecordPeerServed( armed->peer );
-                        }
+                        // observation AND the block is actually in hand, the
+                        // io-thread callback has not credited the arming peer
+                        // (its notify never reached the progress callback - the
+                        // 01-02 seed shape, or the io credit path was skipped by
+                        // its blacklist gate) - credit it here so a served
+                        // block is never under-counted. The block-in-hand gate
+                        // is load-bearing since the 01-04 real-wire-order fix:
+                        // a success-terminal notify (RS_FULL_CONTENT) no longer
+                        // tears the entry down (the vendored client delivers
+                        // the status BEFORE the block), so "still armed" alone
+                        // no longer proves "callback never credited" - a
+                        // terminal-without-block completion must stay
+                        // uncredited. Exactly-once: the io callback tears the
+                        // entry down post-credit, so when it already credited,
+                        // this lookup misses and no double count happens.
+                        auto armed = LookupAttribution( cid );
                         TeardownAttributionIfGeneration( cid, attribution_generation );
                         // Request completed but we don't have the block?
                         // Try one more cache grab
                         if ( auto result = GrabCIDBlock( cid ) )
                         {
+                            if ( armed )
+                            {
+                                RecordPeerServed( armed->peer );
+                            }
                             logger_->debug( "Return node for CID {} instance={}",
                                             cid.toString().value(),
                                             reinterpret_cast<size_t>( this ) );
@@ -474,6 +500,10 @@ namespace sgns::crdt
                         }
                         if ( auto result = GetNodeWithoutRequest( cid ) )
                         {
+                            if ( armed )
+                            {
+                                RecordPeerServed( armed->peer );
+                            }
                             logger_->debug( "Return node for CID {} instance={}",
                                             cid.toString().value(),
                                             reinterpret_cast<size_t>( this ) );
@@ -881,6 +911,17 @@ namespace sgns::crdt
                                         link_cid.toString().value() );
                         AddRoute( link_cid, peerID, address );
                     }
+
+                    // Post-credit teardown (the success-terminal companion
+                    // of the RequestNode notify exception): the credit this
+                    // callback just recorded consumed the entry's purpose,
+                    // so remove it generation-matched NOW - otherwise the
+                    // getNode loop's COMPLETED branch would find it still
+                    // armed and record a SECOND loop-side serve credit for
+                    // the same block. Valid for this deployment's one-block-
+                    // per-request pattern (the AttributionEntry note);
+                    // selectors/batching would need re-validation.
+                    TeardownAttributionIfGeneration( cid, armed->generation );
                 }
             }
         }
