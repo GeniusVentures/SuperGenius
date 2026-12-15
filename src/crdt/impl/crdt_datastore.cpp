@@ -2172,6 +2172,24 @@ namespace sgns::crdt
                     logger_->error( "WaitForJob: CID {} processing failed", cid_string_result.value() );
                     return outcome::failure( Error::NODE_CREATION );
                 }
+                if ( it->second == JobStatus::GIVEN_UP )
+                {
+                    // CR-03: GIVEN_UP is terminal - return the failure NOW,
+                    // never fall through to the wait (the predicate below
+                    // returns true for ANY non-PENDING status, so an unhandled
+                    // terminal busy-spins holding dagWorkerMutex_ until the
+                    // 20-minute deadline, starving every worker and every
+                    // mutex-taking snapshot read). The entry is deliberately
+                    // NOT erased: the given-up state stays queryable for
+                    // health observers (GetSyncHealth's given_up count) until
+                    // a rebroadcast restart or a later MarkJobPending
+                    // overwrites it.
+                    logger_->warn(
+                        "WaitForJob: CID {} given up after max retries - local retries ended, "
+                        "rebroadcast remains the backstop",
+                        cid_string_result.value() );
+                    return outcome::failure( Error::NODE_CREATION );
+                }
             }
             else
             {
@@ -2193,6 +2211,10 @@ namespace sgns::crdt
                 continue;
             }
 
+            // The predicate/handler pair is exhaustive over JobStatus:
+            // PENDING waits here; every other status (COMPLETED, FAILED,
+            // GIVEN_UP) has an explicit handler in the loop body above, so
+            // no terminal status can reach this wait and spin unhandled.
             const auto wait_until = next_log_time < deadline ? next_log_time : deadline;
             dagWorkerCv_.wait_until( lock,
                                      wait_until,
@@ -2277,6 +2299,16 @@ namespace sgns::crdt
             pending_jobs_[cid] = JobStatus::GIVEN_UP;
             given_up_count_.fetch_add( 1, std::memory_order_relaxed );
             logger_->warn( "ScheduleFailedRootRetry: giving up local retries for CID {}", cid.toString().value() );
+            // CR-03: the give-up transition itself wakes its waiters. Every
+            // path to GIVEN_UP (the MarkJobFailed walk, RetryDueFailedRoots,
+            // and the ScheduleFailedRootRetryForTest seam) runs under
+            // dagWorkerMutex_, and MarkJobFailed's outer notify is bypassed by
+            // direct ScheduleFailedRootRetryLocked callers - without this
+            // notify, a blocked WaitForJob waiter sleeps to the 30 s progress
+            // tick and then spins holding the mutex to the 20-minute deadline.
+            // Notifying under the lock is legal: the woken waiter re-acquires
+            // on the unlock.
+            dagWorkerCv_.notify_all();
         }
         else
         {
