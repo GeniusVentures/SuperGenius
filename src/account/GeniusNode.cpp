@@ -60,6 +60,8 @@
 #include "account/ChainRpcEndpointProvider.hpp"
 #include "watcher/impl/bridge_catchup_watcher.hpp"
 #include "migration/MigrationManager.hpp"
+#include "transaction/TransactionConsensusHandler.hpp"
+#include "transaction/PruneEligibility.hpp"
 #include "crdt/globaldb/keypair_file_storage.hpp"
 #include "upnp.hpp"
 #include "processing/processing_tasksplit.hpp"
@@ -433,6 +435,44 @@ namespace sgns
             rpc_catchup_ = true;
         }
         node_logger_->info( "sgns_config.json: rpc_catchup={}", rpc_catchup_ );
+        if ( const auto option = config_json.FindMember( "force_bootstrap_walk" ); option != config_json.MemberEnd() )
+        {
+            if ( option->value.IsBool() )
+            {
+                force_bootstrap_walk_ = option->value.GetBool();
+            }
+            else
+            {
+                node_logger_->warn(
+                    "sgns_config.json: force_bootstrap_walk must be a boolean; recovery remains disabled" );
+            }
+        }
+        const auto read_walk_limit = [&]( const char *name, size_t default_value )
+        {
+            const auto option = config_json.FindMember( name );
+            if ( option == config_json.MemberEnd() )
+            {
+                return default_value;
+            }
+            const auto value = option->value.IsUint64() ? option->value.GetUint64() : 0;
+            const auto limit = static_cast<size_t>( value );
+            // A round trip rejects values that cannot fit size_t on 32-bit targets.
+            if ( value == 0 || static_cast<uint64_t>( limit ) != value )
+            {
+                node_logger_->warn( "sgns_config.json: {} must be a positive integer within size_t range; using {}",
+                                    name,
+                                    default_value );
+                return default_value;
+            }
+            return limit;
+        };
+        bootstrap_walk_max_blocks_  = read_walk_limit( "bootstrap_walk_max_blocks", bootstrap_walk_max_blocks_ );
+        bootstrap_walk_max_retries_ = read_walk_limit( "bootstrap_walk_max_retries", bootstrap_walk_max_retries_ );
+        node_logger_->info( "sgns_config.json: force_bootstrap_walk={}, bootstrap_walk_max_blocks={}, "
+                            "bootstrap_walk_max_retries={}",
+                            force_bootstrap_walk_,
+                            bootstrap_walk_max_blocks_,
+                            bootstrap_walk_max_retries_ );
         // node_type read (CFG-02 / CONTEXT D-02). The resolved node_type_ is the single
         // source of truth for the node role; consumers take it directly.
         if ( config_json.HasMember( "node_type" ) && config_json["node_type"].IsString() )
@@ -469,6 +509,26 @@ namespace sgns
         {
             mirror_results_ = true;
             node_logger_->info( "Archive node: defaulting mirror_results=true" );
+        }
+        // Pruning policy read (GATE-06 / 17-06). The "pruning" object is the CONSENT
+        // gate — absent keys leave the default-disabled config and today's behavior
+        // untouched: no evaluator, no timer, no log line (SC-5). Member parse and
+        // validation have ONE home: PruningConfig::FromJSON (17-04 fail-closed
+        // contract); this block only guards object-ness and delegates.
+        if ( config_json.HasMember( "pruning" ) && config_json["pruning"].IsObject() )
+        {
+            pruning_config_ = PruningConfig::FromJSON( config_json["pruning"] );
+            if ( pruning_config_.disabled_reason )
+            {
+                node_logger_->warn( "sgns_config.json: {}", *pruning_config_.disabled_reason );
+            }
+            node_logger_->info( "sgns_config.json: pruning enabled={}, finality_window={}, dry_run={}, "
+                                "max_erases_per_cycle={}, settle_seconds={}",
+                                pruning_config_.enabled,
+                                pruning_config_.finality_window.value_or( 0 ),
+                                pruning_config_.dry_run,
+                                pruning_config_.max_erases_per_cycle,
+                                pruning_config_.settle_seconds );
         }
         if ( config_json.HasMember( "subnet_id" ) && config_json["subnet_id"].IsUint() )
         {
@@ -698,6 +758,11 @@ namespace sgns
         const auto previous_transition = transition_in_progress_;
         transition_in_progress_        = next_state;
         ++transition_epoch_;
+        if ( trust_bootstrap_sync_handle_ )
+        {
+            trust_bootstrap_sync_handle_->cancel();
+            trust_bootstrap_sync_handle_.reset();
+        }
         state_.store( next_state );
         node_logger_->debug( "Transitioning to state {}", next_state );
 
@@ -776,6 +841,11 @@ namespace sgns
                                             private_network_id_ );
                     }
                 }
+                // Processing and FullNode announcements can share a DAG head.
+                // Enroll trust history before any such head can be sealed while
+                // walking only the processing branch.
+                const std::string trust_topic = std::string( TransactionManager::GNUS_FULL_NODES_TOPIC );
+                tx_globaldb_->AddTopicName( trust_topic );
                 tx_globaldb_->AddListenTopic( ScopedProcessingChannel() );
                 StateTransition( NodeState::INITIALIZING_BLOCKCHAIN );
                 break;
@@ -784,6 +854,9 @@ namespace sgns
             {
                 if ( !blockchain_ )
                 {
+                    // Consensus recovery and certificate ingress precede the trust
+                    // gate; canonical transaction slot decoding must already exist.
+                    TransactionConsensusHandler::RegisterSlotKeyHandler();
                     auto weak_self = weak_from_this();
                     blockchain_    = Blockchain::New(
                         tx_globaldb_,
@@ -846,6 +919,7 @@ namespace sgns
                 }
                 if ( blockchain_ )
                 {
+                    RequestBootstrapWalk();
                     blockchain_->Start();
                     InitBootstrapReconnect();
                     StartBootstrapHealthCheck();
@@ -1027,6 +1101,7 @@ namespace sgns
                             return;
                         }
                     }
+                    RequestBootstrapWalk();
                     if ( !trust_startup_controller_->IsEconomicallyReady() )
                     {
                         // Parking in a WAITING state ends the switch chain: the new
@@ -1134,6 +1209,12 @@ namespace sgns
                     account_service_switching_ = false;
                     return;
                 }
+
+                RequestBootstrapWalk();
+
+                // GATE-06 (17-06 / 18-04): config-gated prune timer — an
+                // absent/disabled pruning config returns immediately (SC-5).
+                StartPruneTimerIfConfigured();
 
                 ++transaction_manager_construction_count_;
                 uint64_t owner_generation;
@@ -1413,6 +1494,8 @@ namespace sgns
             }
             case NodeState::WAITING_FOR_TRUST_GENESIS:
             case NodeState::WAITING_FOR_BURN_GENESIS:
+                RequestTrustBootstrapHeads( transition_epoch_ );
+                break;
             case NodeState::FATAL_TRUST_MISMATCH:
                 break;
                     case NodeState::CREATING:
@@ -1427,6 +1510,149 @@ namespace sgns
             throw;
         }
         transition_in_progress_ = previous_transition;
+    }
+
+    void GeniusNode::RequestTrustBootstrapHeads( uint64_t transition_epoch )
+    {
+        std::lock_guard<std::recursive_mutex> lifecycle_lock( lifecycle_mutex_ );
+        const auto                            state = state_.load();
+        if ( shutdown_started_.load() || account_service_switching_ || transition_epoch_ != transition_epoch ||
+             ( state != NodeState::WAITING_FOR_TRUST_GENESIS && state != NodeState::WAITING_FOR_BURN_GENESIS ) )
+        {
+            return;
+        }
+
+        RequestBootstrapWalk();
+
+        // TransactionManager's periodic sync is not running until trust and burn
+        // confirm. Request existing approvals here, including after peers join
+        // the request-topic mesh; subscribing alone does not replay old heads.
+        const std::string topic     = std::string( TransactionManager::GNUS_FULL_NODES_TOPIC );
+        auto              requested = account_->RequestHeads( { topic } );
+        if ( requested.has_error() )
+        {
+            node_logger_->debug( "Trust bootstrap: head request deferred state={} topic={}{} reason={}; retry in {}s",
+                                 state,
+                                 topic,
+                                 sgns::version::GetNetAndVersionAppendix(),
+                                 requested.error().message(),
+                                 trust_bootstrap_sync_interval_.count() );
+        }
+        else
+        {
+            node_logger_->debug( "Trust bootstrap: requested replicated heads state={} topic={}{}; retry in {}s",
+                                 state,
+                                 topic,
+                                 sgns::version::GetNetAndVersionAppendix(),
+                                 trust_bootstrap_sync_interval_.count() );
+        }
+        trust_bootstrap_sync_handle_.emplace( scheduler_->scheduleWithHandle(
+            [weak_self = weak_from_this(), transition_epoch]
+            {
+                if ( auto self = weak_self.lock() )
+                {
+                    // The scheduler runs on PubSub's context. Keep lifecycle
+                    // locking and signed requests on the node's worker context.
+                    boost::asio::post( *self->io_,
+                                       [weak_self, transition_epoch]
+                                       {
+                                           if ( auto node = weak_self.lock() )
+                                           {
+                                               node->RequestTrustBootstrapHeads( transition_epoch );
+                                           }
+                                       } );
+                }
+            },
+            trust_bootstrap_sync_interval_ ) );
+    }
+
+    void GeniusNode::RequestBootstrapWalk()
+    {
+        std::lock_guard<std::recursive_mutex> lifecycle_lock( lifecycle_mutex_ );
+        if ( bootstrap_walk_timer_ )
+        {
+            boost::system::error_code ignored;
+            bootstrap_walk_timer_->cancel( ignored );
+        }
+        if ( !force_bootstrap_walk_ || !tx_globaldb_ || shutdown_started_.load() )
+        {
+            return;
+        }
+        const auto status = tx_globaldb_->GetForcedWalkStatus();
+        if ( status.state == crdt::CrdtDatastore::ForcedWalkState::Queued ||
+             status.state == crdt::CrdtDatastore::ForcedWalkState::Running )
+        {
+            ScheduleBootstrapWalkCheck();
+            return;
+        }
+        // A completed, non-empty traversal needs no repeated replay. Empty walks
+        // may run before peer heads arrive; incomplete walks retry on bootstrap's
+        // existing retry cadence after routes or validation dependencies arrive.
+        if ( status.state == crdt::CrdtDatastore::ForcedWalkState::Completed &&
+             ( status.visited > 0 || state_.load() == NodeState::READY ) )
+        {
+            return;
+        }
+        if ( status.state == crdt::CrdtDatastore::ForcedWalkState::Incomplete && status.limit_reached )
+        {
+            return; // The operator must increase the configured bound before trying this history again.
+        }
+        if ( status.state == crdt::CrdtDatastore::ForcedWalkState::Idle )
+        {
+            bootstrap_walk_retry_count_ = 0;
+        }
+        const bool retry = status.state == crdt::CrdtDatastore::ForcedWalkState::Incomplete && status.visited > 0;
+        if ( retry && bootstrap_walk_retry_count_ >= bootstrap_walk_max_retries_ )
+        {
+            node_logger_->warn( "Bootstrap recovery: stopping after {} retries; last walk remains incomplete",
+                                bootstrap_walk_retry_count_ );
+            return;
+        }
+        auto weak_db   = std::weak_ptr<crdt::GlobalDB>( tx_globaldb_ );
+        auto requested = tx_globaldb_->RequestForcedWalk(
+            { std::string( TransactionManager::GNUS_FULL_NODES_TOPIC ) },
+            [weak_db]( const crdt::pb::Element &element ) -> outcome::result<bool>
+            {
+                if ( const auto db = weak_db.lock() )
+                {
+                    return PruneEligibility::CanRestoreElement( *db, element.key() );
+                }
+                return outcome::failure( std::errc::operation_canceled );
+            },
+            bootstrap_walk_max_blocks_ );
+        if ( requested.has_error() )
+        {
+            node_logger_->warn( "Bootstrap recovery: cannot queue forced walkthrough: {}",
+                                requested.error().message() );
+            return;
+        }
+        node_logger_->info( "Bootstrap recovery: forced walkthrough requested, max_blocks={}",
+                            bootstrap_walk_max_blocks_ );
+        if ( retry )
+        {
+            ++bootstrap_walk_retry_count_;
+        }
+        ScheduleBootstrapWalkCheck();
+    }
+
+    void GeniusNode::ScheduleBootstrapWalkCheck()
+    {
+        if ( !bootstrap_walk_timer_ )
+        {
+            bootstrap_walk_timer_ = std::make_shared<boost::asio::steady_timer>( *io_ );
+        }
+        bootstrap_walk_timer_->expires_after( trust_bootstrap_sync_interval_ );
+        bootstrap_walk_timer_->async_wait(
+            [weak_self = weak_from_this()]( const boost::system::error_code &error )
+            {
+                if ( !error )
+                {
+                    if ( const auto self = weak_self.lock() )
+                    {
+                        self->RequestBootstrapWalk();
+                    }
+                }
+            } );
     }
 
     bool GeniusNode::IsTrustEconomicallyReady() const
@@ -1813,6 +2039,17 @@ namespace sgns
         read_seconds( "bootstrap_health_check_disconnected_interval_sec",
                       reconnect_config_.health_check_disconnected_interval );
         read( "bootstrap_background_multiplier", reconnect_config_.background_multiplier );
+        auto trust_sync_interval = trust_bootstrap_sync_interval_;
+        read_seconds( "trust_bootstrap_sync_interval_sec", trust_sync_interval );
+        if ( trust_sync_interval > std::chrono::seconds::zero() )
+        {
+            trust_bootstrap_sync_interval_ = trust_sync_interval;
+        }
+        else
+        {
+            node_logger_->warn( "network_config.json: trust_bootstrap_sync_interval_sec must be positive, using {}s",
+                                trust_bootstrap_sync_interval_.count() );
+        }
 
         return settings;
     }
@@ -2432,6 +2669,15 @@ namespace sgns
             gc_timer_->cancel( ignored );
             gc_timer_.reset();
         }
+        if ( prune_dry_run_timer_ )
+        {
+            boost::system::error_code ignored;
+            prune_dry_run_timer_->cancel( ignored );
+            prune_dry_run_timer_.reset();
+        }
+        // The TxPruner holds only status/config (no runtime resources) —
+        // release it beside its timer once the io pool is drained (18-04).
+        tx_pruner_.reset();
 
         // Account-bound services depend on GlobalDB, which in turn depends on
         // GraphSync, the scheduler, PubSub, and the io_context.
@@ -2497,6 +2743,20 @@ namespace sgns
 
         node_logger_->info( "GeniusNode shutdown start" );
 
+        {
+            std::lock_guard<std::recursive_mutex> lifecycle_lock( lifecycle_mutex_ );
+            if ( bootstrap_walk_timer_ )
+            {
+                boost::system::error_code ignored;
+                bootstrap_walk_timer_->cancel( ignored );
+            }
+            if ( trust_bootstrap_sync_handle_ )
+            {
+                trust_bootstrap_sync_handle_->cancel();
+                trust_bootstrap_sync_handle_.reset();
+            }
+        }
+
         // Stop the catch-up watcher before tearing down account-bound services.
         // Only stop it here — destruction is implicit, in declaration order.
         if ( catchup_watcher_ )
@@ -2514,6 +2774,11 @@ namespace sgns
         {
             boost::system::error_code ignored;
             gc_timer_->cancel( ignored );
+        }
+        if ( prune_dry_run_timer_ )
+        {
+            boost::system::error_code ignored;
+            prune_dry_run_timer_->cancel( ignored );
         }
 
         // Unsubscribe from bootstrap disconnect events
@@ -3116,6 +3381,18 @@ namespace sgns
         const auto previous_address = GetAddress();
         BOOST_OUTCOME_TRY( TransferAccount( public_address ) );
         return DeleteAccount( previous_address );
+    }
+
+    outcome::result<std::string> GeniusNode::GetPayoutAddress() const
+    {
+        const auto snapshot = SnapshotAccountServices();
+        if ( !snapshot.account ) return outcome::failure( Error::TRANSACTIONS_NOT_READY );
+        BOOST_OUTCOME_TRY( auto stored, snapshot.account->GetPayoutAddress() );
+        if ( !stored.empty() )
+        {
+            return outcome::success( stored );
+        }
+        return outcome::success( snapshot.account->GetAddress() );
     }
 
     outcome::result<void> GeniusNode::SetPayoutAddress( std::string_view payout_address )
@@ -4240,6 +4517,19 @@ namespace sgns
         return manager_result.value()->GetState();
     }
 
+    PruneStatus GeniusNode::GetPruneStatus() const
+    {
+        // RECL-04 thin delegation (18-04): the queryable surface only — all
+        // status lives in the service. No pruner (disabled config or dry-run
+        // mode, which owns no real-erase status) yields the default
+        // watermark-less status.
+        if ( !tx_pruner_ )
+        {
+            return PruneStatus{};
+        }
+        return tx_pruner_->GetPruneStatus();
+    }
+
     void GeniusNode::SendTransactionAndProof( std::shared_ptr<GeniusTransaction> tx, std::vector<uint8_t> proof )
     {
         auto manager_result = GetTransactionManager();
@@ -4627,6 +4917,17 @@ namespace sgns
         return manager_result.value()->GetTransactionStatusByTxId( txId );
     }
 
+    outcome::result<TransactionLookupResult> GeniusNode::LookupTransaction( const std::string &txId ) const
+    {
+        auto manager_result = GetTransactionManager();
+        if ( !manager_result.has_value() )
+        {
+            node_logger_->error( "{}: Transactions not ready", __func__ );
+            return outcome::failure( std::errc::not_connected );
+        }
+        return manager_result.value()->LookupTransaction( txId );
+    }
+
     void GeniusNode::TransactionStateChanged( TransactionManager::State old_state, TransactionManager::State new_state )
     {
         node_logger_->info( "Transaction Manager state changed from {} to {}", old_state, new_state );
@@ -4823,6 +5124,287 @@ namespace sgns
                                 files.size() - deletedCount,
                                 totalBytes );
         }
+    }
+
+    // ── Prune Dry-Run (GATE-06 / 17-06) ──
+
+    void GeniusNode::StartPruneTimerIfConfigured()
+    {
+        // SC-5 default-off consent gate: an absent/disabled pruning config must
+        // reach nothing below this line — no timer, no evaluator, no log cycle.
+        if ( !pruning_config_.enabled )
+        {
+            return;
+        }
+        // GATE-01 role gate at the wiring (defense in depth — the evaluator
+        // and the TxPruner service re-check at construction). Light nodes
+        // only; full/archive never erase.
+        if ( node_type_ != NodeType::Light )
+        {
+            node_logger_->warn( "Pruning enabled but node_type={} is not Light — pruning is light-only; "
+                                "prune cycle not started",
+                                node_type_ );
+            return;
+        }
+        // 18-04 real-cycle arm (the former dry_run=false WARN-return): the
+        // persistent TxPruner service is constructed ONCE here. The instance
+        // holds only status/config (no CRDT/service references), so it is
+        // generation-safe to keep alive across account switches — every
+        // cycle receives its dependencies from a fresh per-tick snapshot
+        // (D-C4). Its factory re-checks the Light role fail-closed.
+        if ( !pruning_config_.dry_run && !tx_pruner_ )
+        {
+            auto pruner = TxPruner::New( node_type_, pruning_config_ );
+            if ( pruner.has_error() )
+            {
+                node_logger_->error( "TxPruner construction failed: {} — prune cycle not started",
+                                     pruner.error().message() );
+                return;
+            }
+            tx_pruner_ = std::move( pruner.value() );
+        }
+        // The timer is node-scoped: StateTransition reaches this wiring once per
+        // account generation, and an already-running timer keeps its cadence (the
+        // evaluator is constructed per cycle from the live members, so it tracks
+        // generation switches without restarting the timer).
+        if ( prune_dry_run_timer_ )
+        {
+            return;
+        }
+
+        prune_dry_run_timer_               = std::make_unique<boost::asio::steady_timer>( *io_ );
+        std::weak_ptr<GeniusNode> weakSelf = shared_from_this();
+        // The mode is fixed at config load; capture it so the tick dispatches
+        // to the matching cycle function (distinct functions, distinct gates —
+        // the T-18-0404 mode-confusion mitigation).
+        const bool dry_run_tick = pruning_config_.dry_run;
+
+        prune_dry_run_timer_->expires_from_now( std::chrono::minutes( 1 ) );
+        prune_dry_run_timer_->async_wait(
+            [weakSelf, dry_run_tick]( const boost::system::error_code &ec )
+            {
+                if ( ec )
+                {
+                    return;
+                }
+                if ( auto self = weakSelf.lock() )
+                {
+                    if ( dry_run_tick )
+                    {
+                        self->RunPruneDryRunCycle();
+                    }
+                    else
+                    {
+                        self->RunPruneCycle();
+                    }
+                }
+            } );
+        if ( pruning_config_.dry_run )
+        {
+            node_logger_->info( "Prune dry-run timer started: first cycle in 1 min, then every 10 min (read-only)" );
+        }
+        else
+        {
+            // The settle clock stamps on the first tick where the gate holds
+            // (TickGateSettled), so the first REAL cycle lands on the first
+            // tick after the settle window — ~11 min out at the default
+            // cadence, not "in 1 min" (WR-03: the old line sent operators
+            // hunting for a cycle that could not exist yet).
+            node_logger_->info( "Prune timer started: first real cycle on the first tick after the {}s settle "
+                                "window has elapsed from the gate hold (≈11 min at the default cadence), "
+                                "then every 10 min (max {} erases per cycle)",
+                                pruning_config_.settle_seconds,
+                                pruning_config_.max_erases_per_cycle );
+        }
+    }
+
+    void GeniusNode::RunPruneDryRunCycle()
+    {
+        // Phase-13 generation lifecycle: TransactionManager is replaceable, so the
+        // evaluator is NEVER cached — it is constructed from a CONSISTENT snapshot
+        // of the current members on every tick (CR-01). This callback runs on the
+        // io pool, so the account/manager pair must be read under lifecycle_mutex_
+        // (SnapshotAccountServices): an unsynchronized shared_ptr read concurrent
+        // with a SelectAccount/StateTransition reassignment is a data race, not
+        // merely "a member momentarily unset". The snapshot shared_ptrs are held
+        // for the whole cycle so the account (and its UTXOManager, which the
+        // evaluator references) outlives the evaluation even if a generation
+        // switch reassigns the members mid-cycle.
+        //
+        // tx_globaldb_ is deliberately read without the lifecycle lock: it is
+        // assigned once in InitDatabase() before this timer can exist and reset
+        // only in ReleaseRuntimeMembersAfterIoStopped(), after the io pool (this
+        // callback's only executor) has been drained — it is never swapped
+        // concurrently with a cycle.
+        const auto snapshot = SnapshotAccountServices();
+        if ( !tx_globaldb_ || !snapshot.account || !snapshot.manager )
+        {
+            node_logger_->debug( "Prune dry-run cycle skipped: account-bound members unavailable "
+                                 "(generation switch)" );
+        }
+        else
+        {
+            auto evaluator = PruneEligibility::New( *tx_globaldb_,
+                                                    *snapshot.manager,
+                                                    snapshot.account->GetUTXOManager(),
+                                                    node_type_,
+                                                    pruning_config_ );
+            if ( evaluator.has_error() )
+            {
+                // Fail closed: stop the cycle rather than retry a configuration
+                // that cannot construct the evaluator every 10 minutes.
+                node_logger_->error( "Prune dry-run evaluator construction failed: {} — dry-run cycle stopped",
+                                     evaluator.error().message() );
+                return;
+            }
+
+            auto evaluation = evaluator.value()->Evaluate();
+            if ( evaluation.has_error() )
+            {
+                if ( evaluation.error() == std::errc::invalid_argument )
+                {
+                    // Permanent: the fail-closed no-window contract is a broken
+                    // policy state no retry can fix — stop instead of spinning
+                    // on it every cycle.
+                    node_logger_->error( "Prune dry-run evaluation failed: {} — dry-run cycle stopped",
+                                         evaluation.error().message() );
+                    return;
+                }
+                // Transient (e.g. ActiveCRDTDataStore momentarily null across a
+                // GlobalDB restart/generation switch surfaces as
+                // operation_canceled): skip this tick and keep the cadence —
+                // the reschedule below still runs.
+                node_logger_->warn( "Prune dry-run evaluation failed: {} — retrying next cycle",
+                                    evaluation.error().message() );
+                // Skip the summary block: the outcome is errored, value() here
+                // would throw bad_result_access into the io-thread loop.
+            }
+
+            if ( !evaluation.has_error() )
+            {
+                // Generation tag (Phase-13 house pattern, owner-directed):
+                // if an account switch replaced the generation mid-cycle, this
+                // summary describes a RETIRED pair — alive via the snapshot but
+                // no longer current. Tag it instead of reporting it as current;
+                // Phase 18's TxPruner inherits this check before any erase.
+                const bool generation_superseded = ( SnapshotAccountServices().generation != snapshot.generation );
+
+                const auto &result          = evaluation.value();
+                const auto  eligible        = result.EligibleCount();
+                const auto  erasable_blocks = static_cast<size_t>( std::count_if( result.block_reports.begin(),
+                                                                                 result.block_reports.end(),
+                                                                                 []( const BlockGateResult &block )
+                                                                                 { return block.erasable; } ) );
+                node_logger_->info( "Prune dry-run: {} candidate(s), {} eligible / {} ineligible, {}/{} block(s) "
+                                    "erasable ({} held){}",
+                                    result.candidates.size(),
+                                    eligible,
+                                    result.candidates.size() - eligible,
+                                    erasable_blocks,
+                                    result.block_reports.size(),
+                                    result.block_reports.size() - erasable_blocks,
+                                    generation_superseded ? " [generation superseded — retired snapshot]" : "" );
+            }
+        }
+
+        if ( !prune_dry_run_timer_ )
+        {
+            return;
+        }
+        std::weak_ptr<GeniusNode> weakSelf = shared_from_this();
+        prune_dry_run_timer_->expires_from_now( std::chrono::minutes( 10 ) );
+        prune_dry_run_timer_->async_wait(
+            [weakSelf]( const boost::system::error_code &ec )
+            {
+                if ( ec )
+                {
+                    return;
+                }
+                if ( auto self = weakSelf.lock() )
+                {
+                    self->RunPruneDryRunCycle();
+                }
+            } );
+    }
+
+    void GeniusNode::RunPruneCycle()
+    {
+        // 18-04 containment gate (T-18-0404, Pattern 6): this is the REAL
+        // erase arm. Its own FIRST mode gate refuses dry_run=true — the real
+        // cycle must never erase in dry-run mode (source-assertable).
+        if ( pruning_config_.dry_run )
+        {
+            node_logger_->error( "Prune real cycle invoked with dry_run=true — refusing to erase; cycle stopped" );
+            return;
+        }
+        // Phase-13 generation lifecycle (CR-01 — the RunPruneDryRunCycle
+        // discipline): the TxPruner receives a CONSISTENT per-tick snapshot
+        // of the current members, never cached state; the snapshot
+        // shared_ptrs are held for the whole cycle so the account (and its
+        // UTXOManager) outlive the erases even if a generation switch
+        // reassigns the members mid-cycle. tx_globaldb_ is deliberately read
+        // without the lifecycle lock (assigned before this timer can exist,
+        // reset only after the io pool has been drained).
+        const auto snapshot = SnapshotAccountServices();
+        if ( !tx_globaldb_ || !snapshot.account || !snapshot.manager )
+        {
+            node_logger_->debug( "Prune cycle skipped: account-bound members unavailable (generation switch)" );
+        }
+        else if ( SnapshotAccountServices().generation != snapshot.generation )
+        {
+            // Generation-superseded BEFORE any erase (the :4982 pattern):
+            // RunCycle is the only erase path, so this check precedes every
+            // erase the cycle would perform (D-C4 — a stale generation must
+            // never erase through a retired pair).
+            node_logger_->debug( "Prune cycle skipped: generation superseded before any erase (retired snapshot)" );
+        }
+        else if ( !tx_pruner_ )
+        {
+            // Defensive: the arm constructs the service at start; a missing
+            // service must never take a fallback path into erase logic here.
+            node_logger_->error( "Prune cycle skipped: TxPruner service unavailable" );
+        }
+        else
+        {
+            auto cycle = tx_pruner_->RunCycle( *tx_globaldb_,
+                                               *snapshot.manager,
+                                               snapshot.account->GetUTXOManager(),
+                                               snapshot.generation );
+            if ( cycle.has_error() )
+            {
+                if ( TxPruner::IsPermanentStop( cycle.error() ) )
+                {
+                    // Permanent (the 17-06 fail-closed split re-hosted): a
+                    // broken policy state no retry can fix — stop instead of
+                    // spinning on it every 10 minutes. The service logged the
+                    // detail.
+                    node_logger_->error( "Prune cycle failed: {} — prune cycle stopped", cycle.error().message() );
+                    return;
+                }
+                // Transient: skip this tick and keep the cadence — the
+                // reschedule below still runs.
+                node_logger_->warn( "Prune cycle failed: {} — retrying next cycle", cycle.error().message() );
+            }
+        }
+
+        if ( !prune_dry_run_timer_ )
+        {
+            return;
+        }
+        const std::weak_ptr<GeniusNode> weakSelf = shared_from_this();
+        prune_dry_run_timer_->expires_from_now( std::chrono::minutes( 10 ) );
+        prune_dry_run_timer_->async_wait(
+            [weakSelf]( const boost::system::error_code &ec )
+            {
+                if ( ec )
+                {
+                    return;
+                }
+                if ( auto self = weakSelf.lock() )
+                {
+                    self->RunPruneCycle();
+                }
+            } );
     }
 
     // ── Bootstrap Fullnode Reconnection ──

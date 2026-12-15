@@ -30,7 +30,9 @@
 #include "account/NodeType.hpp"
 #include "base/buffer.hpp"
 #include "account/PublicChainInputValidator.hpp"
+#include "transaction/PruneEligibility.hpp"
 #include "transaction/TransactionManager.hpp"
+#include "transaction/TxPruner.hpp"
 #include "account/BridgeRelayer.hpp"
 #include "account/ChainRpcEndpointProvider.hpp"
 #include "eth/eth_watch_service.hpp"
@@ -363,6 +365,13 @@ namespace sgns
          * @return Success when the address is persisted and processing reinitialization is scheduled.
          */
         outcome::result<void> SetPayoutAddress( std::string_view payout_address );
+
+        /**
+         * @brief       Retrieves the processing payout destination: the stored payout
+         *              address when one is saved, otherwise the node account's own address.
+         * @return      The payout address, or an error when the account is not ready.
+         */
+        outcome::result<std::string> GetPayoutAddress() const;
 
         /**
          * @brief Submits an image-processing request described by JSON input.
@@ -927,6 +936,17 @@ namespace sgns
         outcome::result<std::shared_ptr<TransactionManager>> GetTransactionManager() const;
 
         /**
+         * @brief Returns the current prune status (RECL-04, 18-04).
+         * @details Thin delegation to the TxPruner service — the queryable
+         *          surface only; no cycle logic lives here. Returns a
+         *          default (watermark-less, zeroed) status when no pruner
+         *          exists (pruning disabled or dry-run mode, which owns no
+         *          real-erase status).
+         * @return Copy of the watermark + last-cycle counters.
+         */
+        PruneStatus GetPruneStatus() const;
+
+        /**
          * @brief Configures RPC endpoints for a specific EVM chain on the public-chain input validator.
          *
          * Allows callers (including E2E tests) to register RPC endpoints for chains
@@ -952,6 +972,22 @@ namespace sgns
          * @return Outgoing status when present, then incoming status, or INVALID when unknown/not ready.
          */
         TransactionManager::TransactionStatus GetTransactionStatus( const std::string &txId ) const;
+
+        /**
+         * @brief Tri-state local lookup of one transaction by hash (D-03 / SURV-02).
+         * @details Thin passthrough to the TransactionManager's lookup, in the
+         *          GetTransactionStatus shape. Verdicts: tx set => found;
+         *          verdict PRUNED (+ record) => history pruned on this node —
+         *          a distinct answer, never conflated with not-found; verdict
+         *          NOT_FOUND with no tx => unknown hash;
+         *          VALUE_PRESENT_INVARIANT_VIOLATION => reported loudly by the
+         *          manager, never guessed. No RPC/transport mapping (deferred
+         *          per D-03).
+         * @param[in] txId Transaction hash to look up.
+         * @return TransactionLookupResult, or std::errc::not_connected when
+         *         the transaction manager is not ready (the GetTransactionStatus gate).
+         */
+        outcome::result<TransactionLookupResult> LookupTransaction( const std::string &txId ) const;
 
         /**
          * @brief Sets the authorized full-node address for blockchain genesis verification.
@@ -1164,14 +1200,29 @@ namespace sgns
         std::unique_ptr<evmwatcher::BridgeCatchupWatcher>
             catchup_watcher_; ///< Polling watcher that scans historical blocks for bridge burns.
         std::unique_ptr<boost::asio::steady_timer> gc_timer_; ///< Periodic GC timer for result cache cleanup.
+        std::unique_ptr<boost::asio::steady_timer>
+            prune_dry_run_timer_; ///< Periodic timer for the read-only prune dry-run report (GATE-06).
 
         // ───────────────────────────── end ownership order ────────────────────────────
+
+        /// Persistent TxPruner service (18-04), constructed once under
+        /// dry_run=false pruning config. Holds ONLY validated config, the node
+        /// role, the mutex-guarded PruneStatus, and the settle clock — no
+        /// CRDT/service references — so keeping it alive across Phase-13
+        /// account-generation switches is generation-safe (D-C4): every cycle
+        /// receives its dependencies from a fresh per-tick snapshot.
+        std::shared_ptr<TxPruner> tx_pruner_;
 
         std::vector<std::string> my_task_ids_; ///< Recent task IDs submitted by this node (capped in memory).
         static constexpr size_t  kMyTasksMemoryLimit = 50;       ///< Max task IDs kept in @ref my_task_ids_.
         bool                     autodht_;                       ///< Whether DHT discovery is enabled.
         bool                     isprocessor_;                   ///< Whether processing service should run.
         NodeType                 node_type_ = NodeType::Light;   ///< Role from sgns_config.json (default Light).
+        PruningConfig
+            pruning_config_; ///< Pruning policy from sgns_config.json (default disabled — GATE-06 consent gate).
+        bool   force_bootstrap_walk_       = false; ///< Opt-in recovery from sgns_config.json (default disabled).
+        size_t bootstrap_walk_max_blocks_  = 10000; ///< Maximum distinct blocks per recovery walk.
+        size_t bootstrap_walk_max_retries_ = 8;     ///< Maximum retries of non-empty incomplete walks.
         base::Logger             node_logger_;                   ///< Main node logger.
         GeniusNodeConfig         dev_config_;                    ///< Runtime node configuration.
         std::string              ipfs_cache_dir_ = "ipfs_cache"; ///< Directory for IPFS block flat-file cache.
@@ -1246,8 +1297,8 @@ namespace sgns
 
         /**
          * @brief Loads sgns_config.json which contains net_id, subnet_id, bootstrap_fullnodes,
-         *        authorized_full_node, and is_processor. All fields are optional and default to
-         *        safe values (DEV net, empty bootstrap, is_processor=true).
+         *        authorized_full_node, is_processor, and bootstrap recovery settings. All fields are
+         *        optional and default to safe values (DEV net, empty bootstrap, recovery disabled).
          */
         void LoadSgnsConfig();
 
@@ -1260,6 +1311,54 @@ namespace sgns
          * @brief Runs one GC pass: evicts expired result files and enforces space cap.
          */
         void RunResultGC();
+
+        /**
+         * @brief Starts the config-gated prune timer (GATE-06 / SC-5 / 18-04).
+         * @details No-op unless the validated pruning config is enabled — the
+         *          enabled guard is the FIRST executable statement, so an
+         *          absent/disabled pruning object reaches nothing below it
+         *          (no timer, no service, no log line). The node role
+         *          (Light-only) check happens next; then the mode split:
+         *          dry_run=true arms the read-only dry-run cycle; dry_run=false
+         *          (18-04) constructs the persistent TxPruner once (holding
+         *          only status/config — generation-safe, D-C4) and arms the
+         *          SAME node-scoped timer pattern driving the REAL erase
+         *          cycle. An already-running timer keeps its cadence.
+         */
+        void StartPruneTimerIfConfigured();
+
+        /**
+         * @brief Runs one read-only prune-eligibility evaluation and INFO-reports it.
+         * @details Constructs PruneEligibility from a consistent
+         *          SnapshotAccountServices() of the CURRENT members each tick
+         *          (never cached across ticks); the snapshot shared_ptrs are
+         *          held for the whole cycle so the account and its UTXOManager
+         *          outlive the evaluation even across a generation switch
+         *          (CR-01). Calls Evaluate(), emits the per-cycle dry-run
+         *          summary (candidates + block verdicts), and reschedules.
+         *          Performs no write or erase of any kind.
+         */
+        void RunPruneDryRunCycle();
+
+        /**
+         * @brief Runs one REAL prune erase cycle through the TxPruner service.
+         * @details The 18-04 real arm (dry_run=false only — this function's
+         *          own first mode gate is the T-18-0404 containment pin: it
+         *          must never erase under dry_run=true). All cycle logic
+         *          lives in TxPruner (this wiring only snapshots, gates, and
+         *          delegates): per tick it takes a consistent
+         *          SnapshotAccountServices() snapshot, null-guard-skips-and-
+         *          reschedules on generation gaps (the 17-06 Deviation-1
+         *          discipline), checks the generation is still current
+         *          BEFORE invoking the service (the :4982 pattern — RunCycle
+         *          is the only erase path, so the check precedes every
+         *          erase; D-C4), then calls TxPruner::RunCycle with the
+         *          snapshot deps + generation. A permanent-class failure
+         *          (TxPruner::IsPermanentStop) stops the cycle; any other
+         *          failure retries next cycle; the per-cycle INFO summary is
+         *          emitted by the service (RECL-03).
+         */
+        void RunPruneCycle();
 
         /**
          * @brief Initializes application and dependency loggers.
@@ -1429,6 +1528,12 @@ namespace sgns
         void StateTransition( NodeState next_state );
 
         /**
+         * @brief Requests replicated trust heads while economic startup is gated, then schedules a retry.
+         * @param[in] transition_epoch Lifecycle epoch that owns this bootstrap attempt.
+         */
+        void RequestTrustBootstrapHeads( uint64_t transition_epoch );
+
+        /**
          * @brief Runs versioned database migrations on a detached thread.
          * @param[in] callback Callback invoked with the migration result.
          */
@@ -1444,6 +1549,12 @@ namespace sgns
          * @param[in] delay Delay before retrying blockchain initialization.
          */
         void ScheduleBlockchainRetry( std::chrono::seconds delay = std::chrono::seconds( 5 ) );
+
+        /** @brief Requests opt-in recovery while bootstrap is gated, without clearing existing CID seals. */
+        void RequestBootstrapWalk();
+
+        /** @brief Polls recovery on the node context even after bootstrap transitions to READY. */
+        void ScheduleBootstrapWalkCheck();
 
         /**
          * @brief Resolves the bridge_chains_config.json path using D-01 priority:
@@ -1618,6 +1729,12 @@ namespace sgns
         BootstrapReconnectConfig                           reconnect_config_;
         std::optional<libp2p::event::Handle>               bootstrap_disconnect_subscription_;
         std::optional<libp2p::basic::Scheduler::Handle>    health_check_handle_;
+        /// Retry cadence for trust discovery before TransactionManager starts; configured in network_config.json.
+        std::chrono::seconds trust_bootstrap_sync_interval_{ 15 };
+        /// Pending trust discovery retry, protected by lifecycle_mutex_.
+        std::optional<libp2p::basic::Scheduler::Handle>    trust_bootstrap_sync_handle_;
+        std::shared_ptr<boost::asio::steady_timer> bootstrap_walk_timer_; ///< Opt-in recovery continuation timer.
+        size_t bootstrap_walk_retry_count_{ 0 }; ///< Incomplete non-empty walks retried for the active database.
         std::unordered_map<libp2p::peer::PeerId, unsigned> reconnect_attempts_;
         std::mutex                                         reconnect_mutex_;
 

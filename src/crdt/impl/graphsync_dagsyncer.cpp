@@ -58,6 +58,7 @@ namespace sgns::crdt
     GraphsyncDAGSyncer::GraphsyncDAGSyncer( std::shared_ptr<IpfsDatastore> block_datastore,
                                             std::shared_ptr<Graphsync>     graphsync,
                                             std::shared_ptr<libp2p::Host>  host ) :
+        block_datastore_( block_datastore ),
         dagService_(
             std::make_shared<ipfs_lite::ipfs::merkledag::MerkleDagServiceImpl>( std::move( block_datastore ) ) ),
         graphsync_( std::move( graphsync ) ),
@@ -182,6 +183,25 @@ namespace sgns::crdt
                         peer.toBase58(),
                         peerKey,
                         routes.size() );
+    }
+
+    void GraphsyncDAGSyncer::InheritRoutes( const CID &parent, const CID &child )
+    {
+        std::lock_guard lock( routing_mutex_ );
+        const auto      parent_routes = routing_.find( parent );
+        if ( parent_routes == routing_.end() || parent_routes->second.empty() )
+        {
+            return;
+        }
+
+        auto &child_routes = routing_[child];
+        for ( const auto peer_key : parent_routes->second )
+        {
+            if ( std::find( child_routes.begin(), child_routes.end(), peer_key ) == child_routes.end() )
+            {
+                child_routes.push_back( peer_key );
+            }
+        }
     }
 
     outcome::result<void> GraphsyncDAGSyncer::addNode( std::shared_ptr<const ipfs_lite::ipld::IPLDNode> node )
@@ -464,6 +484,28 @@ namespace sgns::crdt
         return dagService_->removeNode( cid );
     }
 
+    outcome::result<void> GraphsyncDAGSyncer::StageBlockRemoval( const CID                                   &cid,
+                                                                 const std::unique_ptr<storage::BufferBatch> &aBatch )
+    {
+        if ( aBatch == nullptr )
+        {
+            return outcome::failure( boost::system::error_code{} );
+        }
+
+        std::lock_guard lock( dagMutex_ );
+        BOOST_OUTCOME_TRY( auto key_bytes, cid.toBytes() );
+        return aBatch->remove( storage::Buffer( std::move( key_bytes ) ) );
+    }
+
+    outcome::result<bool> GraphsyncDAGSyncer::HasRawBlockBytes( const CID &cid ) const
+    {
+        if ( block_datastore_ == nullptr )
+        {
+            return outcome::failure( Error::CID_NOT_FOUND );
+        }
+        return block_datastore_->contains( cid );
+    }
+
     outcome::result<size_t> GraphsyncDAGSyncer::select(
         gsl::span<const uint8_t>                                                     root_cid,
         gsl::span<const uint8_t>                                                     selector,
@@ -514,6 +556,17 @@ namespace sgns::crdt
         auto getCachedNodeResult = GrabCIDBlock( cid );
 
         return getNodeResult.has_value() || getCachedNodeResult.has_value();
+    }
+
+    outcome::result<bool> GraphsyncDAGSyncer::HasStoredBlock( const CID &cid ) const
+    {
+        return HasRawBlockBytes( cid );
+    }
+
+    outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GraphsyncDAGSyncer::GetStoredNode(
+        const CID &cid ) const
+    {
+        return GetNodeFromMerkleDAG( cid );
     }
 
     outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>> GraphsyncDAGSyncer::GetNodeWithoutRequest(

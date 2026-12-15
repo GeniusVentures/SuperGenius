@@ -11,6 +11,7 @@
 
 #include <shared_mutex>
 #include <future>
+#include <atomic>
 #include <chrono>
 #include <queue>
 #include <unordered_set>
@@ -18,6 +19,7 @@
 #include <condition_variable>
 #include <optional>
 #include <thread>
+#include <functional>
 
 #include <boost/asio/steady_timer.hpp>
 #include <ipfs_lite/ipld/ipld_node.hpp>
@@ -61,6 +63,31 @@ namespace sgns::crdt
         using CRDTElementFilterCallback  = CRDTDataFilter::ElementFilterCallback;
         using CRDTNewElementCallback     = CRDTCallbackManager::NewDataCallback;
         using CRDTDeletedElementCallback = CRDTCallbackManager::DeletedDataCallback;
+
+        using RecoveryElementGuard = std::function<outcome::result<bool>( const Element & )>;
+
+        enum class ForcedWalkState
+        {
+            Idle,
+            Queued,
+            Running,
+            Completed,
+            Incomplete,
+            Cancelled
+        };
+
+        struct ForcedWalkStatus
+        {
+            ForcedWalkState state            = ForcedWalkState::Idle;
+            size_t          visited          = 0;
+            size_t          fetched          = 0;
+            size_t          restored         = 0;
+            size_t          skipped_pruned   = 0;
+            size_t          skipped_existing = 0;
+            size_t          deferred         = 0;
+            size_t          errors           = 0;
+            bool            limit_reached    = false;
+        };
 
         enum class JobStatus
         {
@@ -262,6 +289,18 @@ namespace sgns::crdt
         void AddTopicName( std::string topic );
 
         outcome::result<CrdtHeads::CRDTListResult> GetHeadList();
+
+        /** Read the per-key CRDT priority from the owning CrdtSet (read-only).
+        * Contract mirrors CrdtSet::GetPriority (crdt_set.hpp): returns the
+        * stored priority minus 1. A key with NO priority record reads as
+        * success with value 0 -- the NOT_FOUND case is tolerated
+        * (impl/crdt_set.cpp GetPriority) -- so 0 never implies existence;
+        * callers must establish key existence separately. Fails only on
+        * datastore errors other than NOT_FOUND or a malformed record.
+        * @param aKey key string
+        * @return priority of the key or outcome::failure on error
+        */
+        outcome::result<uint64_t>                  GetPriority( const std::string &aKey ) const;
         outcome::result<void>                      RemoveHead( const CID &aCid, const std::string &topic );
         outcome::result<uint64_t>                  GetHeadHeight( const CID &aCid, const std::string &topic );
         outcome::result<void>      AddHead( const CID &aCid, const std::string &topic, uint64_t priority );
@@ -282,10 +321,129 @@ namespace sgns::crdt
 
         std::unordered_set<std::string> GetTopicNames() const;
 
+        /**
+         * @brief Revisit retained topic heads and their ancestry despite completion seals.
+         * @param topics Nonempty subset of enrolled topics to follow.
+         * @param guard Required domain guard; false preserves intentionally pruned elements.
+         * Returning resource_unavailable_try_again defers that element until a later guarded walk.
+         * @param max_blocks Maximum distinct CIDs retained in this request's frontier/visited set.
+         * @param require_registered_filters Defer elements without a matching registered validator.
+         * @return Success when queued, or an error for invalid input, shutdown, or an active walk.
+         * @note Does not remove seals, rewrite heads, or re-filter already present elements.
+         */
+        outcome::result<void> RequestForcedWalk( const std::set<std::string> &topics,
+                                                 RecoveryElementGuard         guard,
+                                                 size_t                       max_blocks,
+                                                 bool                         require_registered_filters = false );
+
+        /** @return A synchronized snapshot of the most recent forced walk. */
+        ForcedWalkStatus GetForcedWalkStatus() const;
+
         outcome::result<std::vector<std::pair<std::string, base::Buffer>>> GetLocalDeltaKeyValues(
             const std::string &cid_string );
 
+        /** Enumerate the keys a delta block carries -- elements AND
+        * tombstones -- keys-only, values discarded. Parses the block itself
+        * at call time (the block is the source of truth; no persistent
+        * reverse index) and NEVER fetches from the network:
+        * GetNodeWithoutRequest is strictly local, so an unknown CID fails.
+        * Both repeated-Element lists are covered because a block-gate
+        * consumer must reject a block carrying a tombstone for a live key.
+        * Sibling of the elements-only GetLocalDeltaKeyValues, which is left
+        * untouched so existing callers' result sets cannot change.
+        * @param cid_string CID string of the delta block
+        * @return carried keys (element keys then tombstone keys) or outcome::failure
+        */
+        outcome::result<std::vector<std::string>> GetLocalDeltaKeys( const std::string &cid_string );
+
+        /** Pure query: true while the CID is queued as a root job or being processed
+        * by a DAG worker -- used by erase guards.
+        * @param cid CID to check
+        * @return true if pending or active, false otherwise
+        */
+        bool IsRootCIDPendingOrActive( const CID &cid );
+
+        /** Forwards the CRDT-entry staging half of the atomic two-level erase to the
+        * owning CrdtSet (D-01). See CrdtSet::StageEraseElement for the no-hook,
+        * caller-owns-the-commit contract.
+        * @param aDataStore caller-owned batch to stage the removes into
+        * @param aKey key whose CRDT entries are staged for erasure
+        * @return outcome::success on success or outcome::failure otherwise
+        */
+        outcome::result<void> StageEraseElement( const std::unique_ptr<storage::BufferBatch> &aDataStore,
+                                                 const std::string                           &aKey );
+
+        /** Vends the compose critical section from the owning CrdtSet (D-01):
+        * an owning std::unique_lock on the CrdtSet's private recursive mutex.
+        * See CrdtSet::MakeComposeLock for the acquire-before-the-first-guard,
+        * commit-inside-the-hold discipline; StageEraseElement is reentrant
+        * under the hold.
+        * @return an owning unique_lock, or a NON-owning guard when the
+        *         underlying CrdtSet is absent -- callers must fail closed on
+        *         !owns_lock()
+        */
+        std::unique_lock<std::recursive_mutex> MakeComposeLock();
+
+        /**
+         * @brief       Test-only observable: how many root-CID fetch attempts
+         *              EnqueueRootCID actually queued (SC-3's zero-fetch proof).
+         * @return      The number of EnqueueRootCID calls that pushed a CID onto
+         *              the pending root queue (the return-true branch).
+         * @note        No production reader; production behavior never consults
+         *              this counter.
+         */
+        static uint64_t GetRootFetchAttemptsForTest();
+
+        /**
+         * @brief       Test-only: resets the fetch-attempt counter to zero.
+         * @note        No production caller; tests bracket delivery windows
+         *              with reset + delta reads.
+         */
+        static void ResetRootFetchAttemptsForTest();
+
+        /**
+         * @brief       Test-only: places @p cid on the failed-root retry
+         *              ladder exactly as one failed external root fetch
+         *              would (ScheduleFailedRootRetryLocked under the
+         *              worker lock).
+         * @note        No production caller may invoke this; tests use it to
+         *              reach the mid-flight ladder state deterministically.
+         * @param[in]   datastore datastore whose retry ladder is seeded
+         * @param[in]   cid root CID to schedule for retry
+         */
+        static void ScheduleFailedRootRetryForTest( CrdtDatastore &datastore, const CID &cid );
+
+        /**
+         * @brief       Test-only: places @p cid on the stalled-delta retry
+         *              ladder exactly as one dependency-stalled delta would.
+         * @note        No production caller may invoke this.
+         * @param[in]   datastore datastore whose retry ladder is seeded
+         * @param[in]   cid delta-block CID to schedule for retry
+         */
+        static void ScheduleStalledDeltaRetryForTest( CrdtDatastore &datastore, const CID &cid );
+
+        /**
+         * @brief       Test-only: current failed-root retry-ladder size.
+         * @note        No production caller may invoke this.
+         * @return      Number of CIDs currently scheduled for failed-root retry.
+         */
+        size_t GetFailedRootRetryCountForTest() const;
+
+        /**
+         * @brief       Test-only: current stalled-delta retry-ladder size.
+         * @note        No production caller may invoke this.
+         * @return      Number of CIDs currently scheduled for stalled-delta retry.
+         */
+        size_t GetStalledDeltaRetryCountForTest() const;
+
     protected:
+        /// Test-only fetch-attempt counter (SC-3): increments once per
+        /// EnqueueRootCID call that actually pushes onto pendingRootQueue_
+        /// (the return-true branch). Zero production readers; defined at file
+        /// scope in crdt_datastore.cpp. Static-member seam shape mirrors
+        /// GlobalDB::erase_interrupt_hook_for_test_.
+        static std::atomic<uint64_t> root_fetch_attempts_for_test_;
+
         friend class PubSubBroadcasterExt;
         friend class ::sgns::Blockchain;
         friend class ::sgns::ValidatorRegistry;
@@ -450,6 +608,22 @@ namespace sgns::crdt
         bool ShouldContinueWorkerThread( DagWorker &dagWorker );
         bool ProcessJobs( std::queue<RootCIDJob> &jobs );
         bool SeedNextExternalRoot();
+        bool                  HasPendingForcedWalk() const;
+        void                  ProcessForcedWalkStep();
+        outcome::result<void> ProcessForcedWalkCID( const CID                   &cid,
+                                                    const std::set<std::string> &topics,
+                                                    const RecoveryElementGuard  &guard,
+                                                    bool                         require_registered_filters,
+                                                    ForcedWalkStatus            &progress );
+        void                  QueueForcedWalkLinks( const IPLDNode &node, const std::set<std::string> &topics );
+        outcome::result<void> RecoverMissingElements( const CID                  &cid,
+                                                      const Delta                &delta,
+                                                      bool                        sealed,
+                                                      const RecoveryElementGuard &guard,
+                                                      bool                        require_registered_filters,
+                                                      ForcedWalkStatus           &progress );
+        void                  FinishForcedWalkLocked();
+        void                  CancelForcedWalkLocked();
         void StopWorkerLoops();
         bool IsCurrentThreadInternalWorker() const;
         void WaitForWorkersToExit();
@@ -459,7 +633,6 @@ namespace sgns::crdt
         /// graphsync_->stop() must run only after they exit or it races their
         /// polling of graphsync request state.
         void StopSyncerAfterWorkerDrain();
-        bool IsRootCIDPendingOrActive( const CID &cid );
         bool IsRootCIDPendingOrActiveLocked( const CID &cid ) const;
         void HandleJobProcessingFailure( const RootCIDJob &job );
         void HandleJobProcessingSuccess( const RootCIDJob &job );
@@ -511,6 +684,18 @@ namespace sgns::crdt
         std::mutex                                           pendingHeadsMutex_;
         std::queue<CID>                                      pendingRootQueue_;
         std::optional<CID>                                   activeRootCID_;
+
+        // Recovery owns its own bounded frontier and never borrows root-job state.
+        static constexpr size_t FORCED_WALK_PROGRESS_INTERVAL = 100;
+        mutable std::mutex      forcedWalkMutex_;
+        ForcedWalkStatus        forcedWalkStatus_;
+        std::queue<CID>         forcedWalkFrontier_;
+        std::set<CID>           forcedWalkScheduled_;
+        std::set<std::string>   forcedWalkTopics_;
+        RecoveryElementGuard    forcedWalkGuard_;
+        size_t                  forcedWalkMaxBlocks_                = 0;
+        bool                    forcedWalkStepActive_               = false;
+        bool                    forcedWalkRequireRegisteredFilters_ = false;
 
         std::shared_ptr<CRDTWorkJournal> work_journal_;
         CRDTDataFilter                   crdt_filter_;
