@@ -2,8 +2,9 @@
  * @file       graphsync_dagsyncer_test.cpp
  * @brief      Logic-level unit suite for the GraphsyncDAGSyncer attribution
  *             carry (dagsync-reliability plan 01-01) plus the reliability-
- *             statistics and advisory-ordering suites (plan 01-02) and the
- *             job-level observability terminals (plan 01-03).
+ *             statistics and advisory-ordering suites (plan 01-02), the
+ *             job-level observability terminals (plan 01-03), and the
+ *             exact-count ground-truth scenario (plan 02-02).
  *
  * Fixture recipe (D-07 unit half, pubsub_graphsync_test.cpp:93-139 form):
  * one GossipPubSub per fixture supplies the real libp2p host StartSync
@@ -2187,5 +2188,153 @@ namespace sgns::crdt
         const auto stats = dag_syncer_->GetPeerStatsSnapshot();
         ASSERT_EQ( stats.size(), 1 );
         EXPECT_EQ( stats.at( 0 ).dial_failures, 1 );
+    }
+
+    // SC#3/D-16 (02-02): the unit-layer ground-truth scenario - every
+    // expected counter value is DERIVED from the scripted fake-seam
+    // mechanics, so a counter that drifted by even one scripted event
+    // fails loudly. Three scripted parts over three distinct CIDs:
+    // (F) one dead dial plus failover to one live dial and one serve,
+    // (N) one no-route lookup, (I) one in-flight-blocked pre-check.
+    // Asserted with == on every surface - per-peer stats, blacklist
+    // snapshots, and all five skip counters - through the pure-read
+    // accessors only (never IsOnBlackList, whose expiry branch mutates
+    // the entry it observes; D-16/T-02-04). The ManualClock stays frozen
+    // for the whole scenario: no window ever gates a later part (the
+    // parts use distinct CIDs and distinct peers), so zero clock
+    // advances and zero wall-time margins are needed.
+    TEST_F( GraphsyncDAGSyncerTest, GroundTruthScenarioExactCounts )
+    {
+        // ---- Part 1 (CID F): failover - 1 dead dial, 1 live dial, 1 serve ----
+        // The FailoverCreditLivePeerServed staging: routes ordered
+        // [dead, live] (AddRoute order assigns registry keys 0 and 1),
+        // the dead peer's request fails RS_CANNOT_CONNECT (FAILED state
+        // + terminal notify so the blacklist path runs), then the live
+        // peer's block is armed-and-delivered and its request completed.
+        auto       failover_node = makeLeafNode( "ground-truth-failover-payload" );
+        const auto cid_f          = failover_node->getCID();
+
+        const auto dead_peer_id = makePeerId( 0xD4 );
+        const auto live_peer_id = makePeerId( 0xD5 );
+        dag_syncer_->AddRoute( cid_f, dead_peer_id, makeAddresses( 4481 ) );
+        dag_syncer_->AddRoute( cid_f, live_peer_id, makeAddresses( 4482 ) );
+
+        std::atomic<bool>      failover_done{ false };
+        boost::optional<NodeResult> failover_result;
+        {
+            ThreadJoinGuard join_guard( std::thread( [&]()
+                                                     {
+                                                         failover_result = dag_syncer_->getNode( cid_f );
+                                                         failover_done   = true;
+                                                     } ) );
+
+            // Dead peer attempted first: one request, then the
+            // connection-class terminal.
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_f ) >= 1; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "ground truth: dead peer request never issued";
+            ASSERT_EQ( requestPeersFor( cid_f ).front().toBase58(), dead_peer_id.toBase58() );
+            fake_graphsync_->failRequest( cid_f, FakeGraphsync::ResponseStatusCode::RS_CANNOT_CONNECT );
+
+            // Failover reaches the live peer: deliver and complete.
+            ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_f ) >= 2; },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "ground truth: live peer request never issued";
+            ASSERT_EQ( requestPeersFor( cid_f ).back().toBase58(), live_peer_id.toBase58() );
+            fake_graphsync_->deliverBlock( cid_f, failover_node->serialize() );
+            fake_graphsync_->completeRequest( cid_f );
+
+            ASSERT_TRUE( waitUntil( [&]() { return failover_done.load(); },
+                                    std::chrono::milliseconds( 5000 ) ) )
+                << "ground truth: failover getNode never returned";
+        }
+        ASSERT_TRUE( failover_result.has_value() && failover_result.value().has_value() )
+            << "ground truth: the failover fetch must return its block";
+
+        // ---- Part 2 (CID N): no-route - zero route entries, no dial ----
+        auto       no_route_node = makeLeafNode( "ground-truth-no-route-payload" );
+        const auto cid_n          = no_route_node->getCID(); // never routed anywhere
+        const auto no_route       = dag_syncer_->getNode( cid_n );
+        ASSERT_TRUE( no_route.has_failure() );
+        EXPECT_TRUE( no_route.error() == GraphsyncDAGSyncer::Error::ROUTE_NOT_FOUND );
+
+        // ---- Part 3 (CID I): in-flight pre-check - blocked before any dial ----
+        auto       inflight_node = makeLeafNode( "ground-truth-inflight-payload" );
+        const auto cid_i          = inflight_node->getCID();
+        const auto third_peer_id  = makePeerId( 0xD6 );
+        dag_syncer_->AddRoute( cid_i, third_peer_id, makeAddresses( 4483 ) );
+        // The vendored one-in-flight guard shape: an IN_PROGRESS request
+        // for this CID blocks the fetch before any dial.
+        fake_graphsync_->setRequestState( cid_i, FakeGraphsync::RequestState::IN_PROGRESS );
+        const auto blocked = dag_syncer_->getNode( cid_i );
+        ASSERT_TRUE( blocked.has_failure() );
+        EXPECT_TRUE( blocked.error() == GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED );
+
+        // ---- The assertion block: every counter surface, all == ----
+        // requestLog (per-CID counting, never the global log size - the
+        // plan 01-01 lesson):
+        ASSERT_EQ( countRequestsFor( cid_f ), 2U )
+            << "F: staging - one dead dial plus one failover dial";
+        ASSERT_EQ( countRequestsFor( cid_n ), 0U ) << "N: staging - no candidate existed to dial";
+        ASSERT_EQ( countRequestsFor( cid_i ), 0U ) << "I: staging - the pre-check blocked before any dial";
+        const auto cid_f_peers = requestPeersFor( cid_f );
+        ASSERT_EQ( cid_f_peers.size(), 2U );
+        EXPECT_EQ( cid_f_peers.front().toBase58(), dead_peer_id.toBase58() )
+            << "F: the dead route-first entry was attempted first";
+        EXPECT_EQ( cid_f_peers.back().toBase58(), live_peer_id.toBase58() )
+            << "F: the failover reached the live route entry";
+
+        // Per-peer stats: the registry assigns keys in AddRoute order
+        // (dead key 0, live key 1, third peer key 2), but the first stats
+        // EVENT creates the entry - the never-dialed third peer owns no
+        // entry even though its route registered the key.
+        const auto stats = dag_syncer_->GetPeerStatsSnapshot();
+        ASSERT_EQ( stats.size(), 2U ) << "only the two dialed peers own stats entries";
+        const auto &dead_stats = stats.at( 0 );
+        EXPECT_EQ( dead_stats.dial_attempts, 1U ) << "dead: one scripted dial (F's first request)";
+        EXPECT_EQ( dead_stats.dial_failures, 1U ) << "dead: one scripted RS_CANNOT_CONNECT terminal";
+        EXPECT_EQ( dead_stats.blocks_served, 0U ) << "dead: the failed request never delivered a block";
+        const auto &live_stats = stats.at( 1 );
+        EXPECT_EQ( live_stats.dial_attempts, 1U ) << "live: one scripted dial (F's failover request)";
+        EXPECT_EQ( live_stats.dial_failures, 0U ) << "live: its request completed successfully";
+        EXPECT_EQ( live_stats.blocks_served, 1U )
+            << "live: one scripted deliverBlock on the armed request";
+        EXPECT_EQ( stats.count( 2 ), 0U )
+            << "third peer: the pre-check blocked before any stats event could create an entry";
+
+        // Blacklist snapshots (pure copies - never IsOnBlackList, whose
+        // expiry branch mutates the entry it observes):
+        const auto dead_snapshot = dag_syncer_->GetBlacklistSnapshot( dead_peer_id );
+        EXPECT_EQ( dead_snapshot.failures, 1U )
+            << "dead: one BlackListPeer call from the single connection-class failure";
+        EXPECT_FALSE( dead_snapshot.ever_connected ) << "dead: the dial never succeeded";
+        EXPECT_EQ( dead_snapshot.backoff_attempts, 0U )
+            << "backoff_attempts is 0 by derivation, not 1: AddToBlackList's emplace constructs "
+               "the entry with failures = 1 while the BlacklistEntry constructor initializes "
+               "backoff_attempts = 0, and the ONLY increment site is IsOnBlackList's "
+               "timeout-expiry branch - never reached here (a single RS_CANNOT_CONNECT creates "
+               "a fresh entry; the frozen clock leaves now - timestamp == 0, never past the 10 s "
+               "never-connected window; no post-admission IsOnBlackList(dead) observation runs "
+               "in this scenario; GetBlacklistSnapshot is a pure copy that cannot bump the "
+               "counter even after later clock advances)";
+        const auto live_snapshot = dag_syncer_->GetBlacklistSnapshot( live_peer_id );
+        EXPECT_EQ( live_snapshot.failures, 0U ) << "live: the default snapshot - never blacklisted";
+        EXPECT_FALSE( live_snapshot.ever_connected ) << "live: the default snapshot - never blamed";
+        const auto third_snapshot = dag_syncer_->GetBlacklistSnapshot( third_peer_id );
+        EXPECT_EQ( third_snapshot.failures, 0U )
+            << "third peer: accounting, never blame (D-03) - the pre-check never dialed it";
+        EXPECT_FALSE( third_snapshot.ever_connected ) << "third peer: the default snapshot";
+
+        // All five skip counters - a drift in ANY class fails the test:
+        const auto skip_counters = dag_syncer_->GetSkipCounters();
+        EXPECT_EQ( skip_counters.no_route, 1U ) << "N: one zero-route getNode terminal";
+        EXPECT_EQ( skip_counters.in_flight_blocked, 1U )
+            << "I: one scripted IN_PROGRESS pre-check observation";
+        EXPECT_EQ( skip_counters.skipped_blacklist, 0U )
+            << "no candidate was skipped by the connection-blacklist gate (F dialed both)";
+        EXPECT_EQ( skip_counters.skipped_cid_suppression, 0U )
+            << "no content-class failure was recorded (F's terminal is connection-class)";
+        EXPECT_EQ( skip_counters.budget_exhausted, 0U )
+            << "no fetch reached the total fetch budget";
     }
 } // namespace sgns::crdt
