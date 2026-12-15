@@ -581,4 +581,99 @@ namespace sgns::crdt
         EXPECT_EQ( snapshot.failures, 0 );
         EXPECT_FALSE( snapshot.ever_connected );
     }
+
+    // CR-03/OBS-02: every terminal job status terminates its waiter. A
+    // CID-keyed pending entry shared between the put path (AddDAGNode's
+    // WaitForJob) and the external-root retry ladder is flipped to
+    // GIVEN_UP under the waiter - the give-up transition's own
+    // dagWorkerCv_ notify must wake the blocked waiter (never the 30 s
+    // progress tick, never a mutex-held spin to the 20-minute deadline),
+    // the handler returns the terminal failure without erasing the entry,
+    // and GetSyncHealth - the mutex-taking snapshot read the livelock
+    // starved - stays readable and still counts the given-up state.
+    TEST_F( CrdtDatastoreSyncHealthTest, WaitForJobGivenUpFailsPromptly )
+    {
+        // The put-path node: Publish -> CreateDAGNode -> AddDAGNode is the
+        // public route to WaitForJob (AddDAGNode itself is protected). On a
+        // fresh store (no heads) with empty topics, CreateDAGNode builds the
+        // node as raw content from the SAME serialized delta - with the
+        // priority pre-set to the fresh-store height (1) CreateDAGNode
+        // writes, the node CID equals this precomputed leaf's CID, so the
+        // announced external root, the stalled fetch, and the put-path
+        // waiter all share ONE CID-keyed pending entry.
+        auto delta    = std::make_shared<CrdtDatastore::Delta>();
+        auto element  = delta->add_elements();
+        element->set_key( "waitforjob-givenup" );
+        delta->set_priority( 1 );
+        const auto node = makeLeafNode( delta->SerializeAsString() );
+        const auto cid  = node->getCID();
+        const auto peer = makePeerId( 0xA6 );
+        dag_syncer_->AddRoute( cid, peer, makeAddresses( 4607 ) );
+
+        // Stall the single DAG worker inside HandleRootCIDBlock's fetch:
+        // the fetch issues its request, the fake holds it IN_PROGRESS (the
+        // default un-scripted state), and the worker parks in getNode's
+        // in-progress wait - the shared CID-keyed entry stays PENDING.
+        announceRootCID( cid );
+        ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid ) >= 1; },
+                                std::chrono::milliseconds( 5000 ) ) )
+            << "stalled fetch: the worker's request never issued";
+
+        // The put path: MarkJobPending keeps the shared entry PENDING, the
+        // self-created job queues behind the stalled worker (root jobs
+        // process one at a time), and AddDAGNode's WaitForJob blocks on the
+        // condition variable - the exact shared-entry coexistence the
+        // review's reachability describes.
+        std::atomic<bool>                       done{ false };
+        boost::optional<outcome::result<CID>> add_result;
+        {
+            ThreadJoinGuard guard( std::thread( [&]()
+                                                {
+                                                    add_result = crdt_datastore_->Publish( delta, {} );
+                                                    done       = true;
+                                                } ) );
+
+            // Drive the ladder to give-up (the GiveUpSetsTerminalStateAndCounter
+            // nine-call seam idiom). If the waiter thread has not yet reached
+            // its cv wait when the give-up fires, its MarkJobPending resets
+            // the entry to PENDING and the notify is missed - so re-drive the
+            // (fresh) ladder until the waiter observes the terminal.
+            for ( int round = 0; round < 3 && !done.load(); ++round )
+            {
+                for ( int attempt = 0; attempt < 9; ++attempt )
+                {
+                    CrdtDatastore::ScheduleFailedRootRetryForTest( *crdt_datastore_, cid );
+                }
+                (void) waitUntil( [&]() { return done.load(); }, std::chrono::milliseconds( 500 ) );
+            }
+
+            // Promptness bound: a notify-driven wake lands in milliseconds, so
+            // the 5 s margin only ever fails when the waiter did NOT wake on
+            // the give-up transition itself (CR-03: pre-fix it sleeps to the
+            // 30 s tick, then spins HOLDING dagWorkerMutex_ to the 20-minute
+            // deadline, starving every worker and every snapshot read).
+            EXPECT_TRUE( done.load() )
+                << "WaitForJob must terminate promptly on GIVEN_UP - woken by the give-up transition's own notify";
+
+            // Unfixed-code release only: Close() sets closeStarted_, which
+            // the wait loop checks on every iteration, so the join below
+            // stays bounded instead of waiting out the 20-minute deadline.
+            if ( !done.load() )
+            {
+                crdt_datastore_->Close();
+            }
+        } // ThreadJoinGuard: join the waiter thread
+
+        ASSERT_TRUE( add_result.has_value() ) << "the put path must have returned";
+        EXPECT_TRUE( add_result.value().has_error() ) << "GIVEN_UP must fail the waiter";
+
+        // Starvation probe: GetSyncHealth needs dagWorkerMutex_ - it returns
+        // promptly after the join, and the given-up entry is still counted
+        // (the handler does NOT erase it; the status stays queryable for
+        // health observers until a rebroadcast restart or a later
+        // MarkJobPending overwrites it).
+        const auto health = crdt_datastore_->GetSyncHealth();
+        EXPECT_GE( health.given_up, 1 ) << "the given-up entry must stay queryable";
+        EXPECT_GE( health.given_up_total, 1 );
+    }
 } // namespace sgns::crdt
