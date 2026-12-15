@@ -676,4 +676,109 @@ namespace sgns::crdt
         EXPECT_GE( health.given_up, 1 ) << "the given-up entry must stay queryable";
         EXPECT_GE( health.given_up_total, 1 );
     }
+
+    // CR-02/OBS-02: the give-up design's stated backstop works. A root given
+    // up after MAX_FAILED_ROOT_RETRIES with a live LRU placeholder (the seed
+    // path's InitCIDBlock ran before the fetch failed) completes through a
+    // reachable provider on the next announcement - the rebroadcast restarts
+    // the local retry budget exactly as it does for a still-retrying FAILED
+    // root - with NO cache eviction (the test never touches the cache) and
+    // the cumulative given_up_total counter preserved (monotonic, never
+    // reset, never decremented).
+    TEST_F( CrdtDatastoreSyncHealthTest, GivenUpRootRecoversViaRebroadcast )
+    {
+        // The recovered root's content must parse as a CRDT Delta
+        // (ProcessNode's GetDeltaFromNode) - a raw string leaf fails
+        // NODE_DESERIALIZATION and the recovery could never complete.
+        auto delta   = std::make_shared<CrdtDatastore::Delta>();
+        auto element = delta->add_elements();
+        element->set_key( "give-up-recovery" );
+        delta->set_priority( 1 );
+        const auto node = makeLeafNode( delta->SerializeAsString() );
+        const auto cid  = node->getCID();
+
+        // Dead-provider staging (the FailureRecordRetainsReasonAndAttempts
+        // idiom): the production never-connected backoff (10 s base) keeps
+        // the dead peer skipped for the whole test, so the recovery fetch
+        // can only go to the live provider.
+        const auto dead_peer = makePeerId( 0xA7 );
+        dag_syncer_->AddRoute( cid, dead_peer, makeAddresses( 4609 ) );
+        dag_syncer_->AddToBlackList( dead_peer );
+
+        // The worker seeds the root: CreateRootJob's InitCIDBlock places the
+        // LRU placeholder, the fetch fails ALL_ROUTES_EXHAUSTED (the only
+        // candidate is blacklisted, no request is issued), and MarkJobFailed
+        // records the reason and places the ladder's first attempt.
+        announceRootCID( cid );
+        std::chrono::milliseconds waited( 0 );
+        ASSERT_WAIT_FOR_CONDITION(
+            [&]()
+            {
+                const auto health = crdt_datastore_->GetSyncHealth();
+                const auto it     = health.failure_records.find( cid );
+                return it != health.failure_records.end() && it->second.attempts >= 1;
+            },
+            std::chrono::milliseconds( 10000 ),
+            "seeded failure record never landed",
+            &waited );
+
+        // Attempts 2 through 9 via the sanctioned seam: the 9th exceeds
+        // MAX_FAILED_ROOT_RETRIES (8) - the give-up branch erases the retry
+        // entry and flips the entry to GIVEN_UP while the placeholder from
+        // the real seeded fetch is still live.
+        for ( int attempt = 0; attempt < 8; ++attempt )
+        {
+            CrdtDatastore::ScheduleFailedRootRetryForTest( *crdt_datastore_, cid );
+        }
+        {
+            auto status = crdt_datastore_->GetJobStatus( cid );
+            ASSERT_TRUE( status.has_value() ) << "the given-up terminal must read as a job status";
+            ASSERT_EQ( status.value(), CrdtDatastore::JobStatus::GIVEN_UP )
+                << "staging gate: the root must be in the given-up terminal before the recovery";
+        }
+
+        // The recovery: a reachable provider plus the sender's periodic
+        // rebroadcast. The server delivers when the datastore's own requeued
+        // fetch appears (the serveBlockFromPeer delivery idiom, but driven
+        // on the recovery fetch, never a test-issued request).
+        const auto live_peer = makePeerId( 0xA8 );
+        dag_syncer_->AddRoute( cid, live_peer, makeAddresses( 4610 ) );
+        {
+            ThreadJoinGuard server_guard( std::thread( [&]()
+                                                        {
+                                                            if ( waitUntil(
+                                                                     [&]() { return countRequestsFor( cid ) >= 1; },
+                                                                     std::chrono::milliseconds( 15000 ) ) )
+                                                            {
+                                                                fake_graphsync_->deliverBlock( cid,
+                                                                                               node->serialize() );
+                                                                fake_graphsync_->completeRequest( cid );
+                                                            }
+                                                        } ) );
+
+            announceRootCID( cid ); // the sender's periodic rebroadcast
+
+            ASSERT_WAIT_FOR_CONDITION(
+                [&]()
+                {
+                    auto status = crdt_datastore_->GetJobStatus( cid );
+                    return status.has_value() && status.value() == CrdtDatastore::JobStatus::COMPLETED;
+                },
+                std::chrono::milliseconds( 15000 ),
+                "given-up root never recovered via rebroadcast (CR-02: the restart branch handles FAILED only, "
+                "the GIVEN_UP announcement is skipped)",
+                &waited );
+        } // ThreadJoinGuard: join the server thread
+
+        // The root is fetchable again - recovered WITHOUT any cache eviction
+        // (the test never calls DeleteCIDBlock or manipulates the cache).
+        ASSERT_TRUE( dag_syncer_->GetNodeWithoutRequest( cid ).has_value() )
+            << "the recovered root must be retrievable without a new request";
+
+        // The current-state count drops as the entry left the terminal; the
+        // cumulative counter is preserved (never reset, never decremented).
+        const auto health = crdt_datastore_->GetSyncHealth();
+        EXPECT_EQ( health.given_up, 0 ) << "the entry left the given-up terminal";
+        EXPECT_EQ( health.given_up_total, 1 ) << "the cumulative counter is preserved across the recovery";
+    }
 } // namespace sgns::crdt
