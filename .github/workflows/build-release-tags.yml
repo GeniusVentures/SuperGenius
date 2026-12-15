@@ -892,6 +892,14 @@ jobs:
           fi
         env:
           GITHUB_EVENT_INPUTS_TAG: ${{ github.event.inputs.tag }}
+          # GeniusWallet 1b3ac32 (#300) precedent: release view/create are
+          # same-repo Contents operations, which the ephemeral GITHUB_TOKEN
+          # already covers via the workflow-level `permissions: contents:
+          # write` - sidestepping the GNUS_TOKEN_1 PAT's missing Contents
+          # permission (HTTP 403 on all six release steps of run 49490546405).
+          # The job-level GH_TOKEN stays GNUS_TOKEN_1 for the cross-repo
+          # thirdparty/zkLLVM release downloads, which GITHUB_TOKEN cannot do.
+          GH_TOKEN: ${{ github.token }}
 
       - name: Compress build artifacts
         working-directory: ${{github.workspace}}/SuperGenius/${{env.BUILD_DIRECTORY}}
@@ -902,6 +910,10 @@ jobs:
       - name: Release file
         working-directory: ${{github.workspace}}/SuperGenius/${{env.BUILD_DIRECTORY}}
         shell: bash
+        env:
+          # Same fix as the create step: the upload is a same-repo Contents
+          # operation covered by GITHUB_TOKEN's contents: write.
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo -e "Uploading ${FILE_NAME} to release ${TAG_NAME}"
           gh release upload --clobber ${TAG_NAME} ${FILE_NAME}
