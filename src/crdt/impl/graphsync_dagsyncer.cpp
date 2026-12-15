@@ -1230,7 +1230,11 @@ namespace sgns::crdt
     {
         std::lock_guard lock( blacklist_mutex_ );
 
-        uint64_t now = GetCurrentTimestampMs();
+        // SC#2 (02-01): the epoch source is the injected steady clock, so
+        // blacklist expiry is ManualClock-controllable in tests (the getNode
+        // budget keeps its own wall-clock source by design).
+        uint64_t now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>( steady_now_().time_since_epoch() ).count() );
 
         if ( auto [it, inserted] = blacklist_.emplace( peer.toMultihash(), BlacklistEntry( now, 1 ) ); !inserted )
         {
@@ -1308,7 +1312,8 @@ namespace sgns::crdt
                 break;
             }
 
-            uint64_t        now   = GetCurrentTimestampMs();
+            uint64_t        now   = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>( steady_now_().time_since_epoch() ).count() );
             BlacklistEntry &entry = it->second;
 
             // If no failures yet, not blacklisted
@@ -1441,25 +1446,15 @@ namespace sgns::crdt
         }
     }
 
-    uint64_t GraphsyncDAGSyncer::GetCurrentTimestamp()
-    {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::seconds>( std::chrono::system_clock::now().time_since_epoch() )
-                .count() );
-    }
-
-    uint64_t GraphsyncDAGSyncer::GetCurrentTimestampMs()
-    {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::system_clock::now().time_since_epoch() )
-                .count() );
-    }
-
     void GraphsyncDAGSyncer::RecordCIDFailure( const PeerId &peer, const CID &cid ) const
     {
         std::lock_guard<std::mutex> lock( cid_failures_mutex_ );
         auto                        key = std::make_pair( peer.toMultihash(), cid );
-        cid_failures_[key]              = GetCurrentTimestamp();
+        // SC#2 (02-01): seconds-epoch read from the injected steady clock -
+        // the CID_FAILURE_SUPPRESSION window stays seconds-denominated, now
+        // ManualClock-controllable in tests.
+        cid_failures_[key]              = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>( steady_now_().time_since_epoch() ).count() );
         logger_->debug( "Recorded CID failure: peer {} cannot provide CID {}",
                         peer.toBase58(),
                         cid.toString().value() );
@@ -1479,7 +1474,9 @@ namespace sgns::crdt
         // Short rather than minutes: when the failing peer is the only route (common
         // in small meshes), a long suppression makes the CID unfetchable for the
         // whole window even after the peer recovers.
-        const std::chrono::seconds failure_age{ GetCurrentTimestamp() - it->second };
+        const uint64_t now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>( steady_now_().time_since_epoch() ).count() );
+        const std::chrono::seconds failure_age{ now - it->second };
 
         if ( failure_age > CID_FAILURE_SUPPRESSION )
         {

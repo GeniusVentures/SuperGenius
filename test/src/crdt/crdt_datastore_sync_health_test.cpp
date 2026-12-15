@@ -16,11 +16,12 @@
  * end to end.
  *
  * Determinism: the ManualClock owns the rollup cadence (the worker
- * loop's rollup gate reads the dagsyncer's GetSteadyClockNow), so
- * RollupEmitsOnCadence advances the clock rather than sleeping - the
- * only real-time costs are the 500 ms worker ticks (bounded by
- * ASSERT_WAIT_FOR_CONDITION) and the ~150 ms blacklist-expiry pacing in
- * GetSyncHealthPureSnapshot. No production constant is shortened.
+ * loop's rollup gate reads the dagsyncer's GetSteadyClockNow) and, since
+ * the 02-01 timestamp migration, the blacklist/CID-failure expiry windows
+ * - RollupEmitsOnCadence and GetSyncHealthPureSnapshot advance the clock
+ * rather than sleeping. The only real-time cost is the 500 ms worker
+ * ticks (bounded by ASSERT_WAIT_FOR_CONDITION). No production constant is
+ * shortened.
  */
 
 #include <chrono>
@@ -515,11 +516,16 @@ namespace sgns::crdt
             // exactly the observer effect this test pins absent.
             BlacklistBackoffGuard backoff_guard( 100 );
             dag_syncer_->AddToBlackList( peer );
+            // Past the flat override window: the entry releases (the expiry
+            // reads the injected clock since the 02-01 migration).
+            clock_.advance( std::chrono::milliseconds( 150 ) );
             ASSERT_TRUE( waitUntil( [&]() { return !dag_syncer_->IsOnBlackList( peer ); },
                                     std::chrono::milliseconds( 5000 ) ) )
                 << "blacklist entry never expired under the flat test backoff";
-            // Past the expiry-bump the passing poll just wrote.
-            std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+            // Past the expiry-bump the passing poll just wrote: the entry is
+            // expired again for the read loop below, so a mutating read
+            // would be observable.
+            clock_.advance( std::chrono::milliseconds( 150 ) );
         }
 
         const auto before = dag_syncer_->GetBlacklistSnapshot( peer );

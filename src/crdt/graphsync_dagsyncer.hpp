@@ -37,11 +37,13 @@ namespace sgns::crdt
         using Logger             = base::Logger;
         using BlockCallback      = Graphsync::BlockCallback;
 
-        /// @brief Injectable steady-clock source (D-06/D-07): NEW timing state
-        ///        (stats recency; later decay/idle horizons) reads through it
-        ///        so logic-level tests are hermetic. The existing getNode
-        ///        budget and the blacklist/CID-failure timestamps keep their
-        ///        current time sources untouched.
+        /// @brief Injectable steady-clock source (D-06/D-07): all timing state
+        ///        EXCEPT the getNode budget reads through it so logic-level
+        ///        tests are hermetic - stats recency, decay/idle horizons,
+        ///        and (02-01, SC#2) the blacklist and CID-failure expiry
+        ///        timestamps. The getNode budget keeps its own wall-clock
+        ///        source (kTotalFetchTimeout is a real wall-time bound on
+        ///        fetch latency, deliberately not clock-scriptable).
         using SteadyClockFn = std::function<std::chrono::steady_clock::time_point()>;
 
         // New peer registry types
@@ -414,9 +416,6 @@ namespace sgns::crdt
         void                                SetRequestStatus( const CID &cid, ResponseStatusCode code ) const;
         boost::optional<ResponseStatusCode> GetRequestStatus( const CID &cid ) const;
         void                                ClearRequestStatus( const CID &cid ) const;
-
-        static uint64_t GetCurrentTimestamp();
-        static uint64_t GetCurrentTimestampMs();
 
         /// Using exponential backoff for both cases but with different base values;
         /// returns MILLISECONDS; a nonzero test override short-circuits the formula.

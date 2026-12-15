@@ -16,10 +16,14 @@
  * getNode runs synchronously on a worker thread while the test thread
  * scripts the fake (deliverBlock / failRequest / completeRequest) - the
  * scenario transitions themselves are deterministic, never real-network
- * waits; ASSERT_WAIT_FOR_CONDITION is used only for host startup. The
- * documented real-time exceptions: the plan 01 zombie budget expiry
- * (~20 s) and the plan 02 sole-route suppression expiry (~4-5 s, the
- * unfetchability guard) - both sequenced last in the file.
+ * waits; ASSERT_WAIT_FOR_CONDITION is used only for host startup.
+ * Determinism (02-01, SC#2): blacklist expiry, backoff windows, and CID
+ * suppression are ManualClock-driven - every release or suppression
+ * elapse in this suite is a clock_.advance plus a bounded observation on
+ * the observable, never a wall-time margin sleep. The one documented
+ * real-time exception: the plan 01 zombie budget expiry (~20 s,
+ * kTotalFetchTimeout keeps its own wall-clock source by design),
+ * sequenced last in the file.
  */
 
 #include <chrono>
@@ -991,18 +995,22 @@ namespace sgns::crdt
 
         // Pre-existing blacklist entry so the serve's credit has something
         // to flip (RecordSuccessfulConnection is existing-entry-only);
-        // flat 100 ms override RAII-guarded. The 150 ms sleep below paces
-        // ONLY the getNode ADMISSION gate (the IsOnBlackList expiry branch
-        // rewrites the timestamp on every expired check, so the sleep holds
-        // the renewed window past the override before the fetch starts);
-        // the delivery itself needs no pacing - the callback credit path
-        // carries no admission gate since the CR-01 fix.
+        // flat 100 ms override RAII-guarded. The paired clock advances
+        // below pace ONLY the getNode ADMISSION gate (the IsOnBlackList
+        // expiry branch rewrites the timestamp on every expired check, so
+        // the second advance holds the renewed window past the override
+        // before the fetch starts); the delivery itself needs no pacing -
+        // the callback credit path carries no admission gate since the
+        // CR-01 fix.
         {
             BlacklistBackoffGuard backoff_guard( 100 );
             dag_syncer_->AddToBlackList( peer );
+            // Past the flat override window: the entry releases.
+            clock_.advance( std::chrono::milliseconds( 150 ) );
             ASSERT_TRUE( waitUntil( [&]() { return !dag_syncer_->IsOnBlackList( peer ); },
                                     std::chrono::milliseconds( 5000 ) ) );
-            std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+            // Past the expiry-bump the passing poll just wrote.
+            clock_.advance( std::chrono::milliseconds( 150 ) );
 
             // Credit through the fake: armed request + delivered block.
             std::atomic<bool>                    served_done{ false };
@@ -1127,12 +1135,13 @@ namespace sgns::crdt
     // Blacklist timing note: a pre-existing (expired) entry on the arming
     // peer makes the credit's ever_connected flip observable. IsOnBlackList
     // bumps the entry timestamp on every EXPIRED check, so consecutive
-    // checks must sit > the flat override apart; the 150 ms sleep below
-    // holds the admission gap deterministically above the guard's 100 ms
-    // (it paces the getNode ADMISSION gate, which still renews on expiry).
-    // The late delivery itself needs no pacing: the callback credit path
-    // carries no admission gate since the CR-01 fix, so the block may land
-    // inside the retry walk's renewed blacklist window.
+    // checks must sit > the flat override apart; the paired clock_.advance
+    // calls below hold the admission gap deterministically above the
+    // guard's 100 ms (they pace the getNode ADMISSION gate, which still
+    // renews on expiry). The late delivery itself needs no pacing: the
+    // callback credit path carries no admission gate since the CR-01 fix,
+    // so the block may land inside the retry walk's renewed blacklist
+    // window.
     TEST_F( GraphsyncDAGSyncerTest, ZombieLateDeliveryCreditsArmingPeer )
     {
         const auto node = makeLeafNode( "zombie-payload" );
@@ -1148,11 +1157,13 @@ namespace sgns::crdt
         // flat 100 ms override is RAII-guarded (roadmap constraint).
         BlacklistBackoffGuard backoff_guard( 100 );
         dag_syncer_->AddToBlackList( arming_peer );
+        // Past the flat override window: the entry releases.
+        clock_.advance( std::chrono::milliseconds( 150 ) );
         ASSERT_TRUE( waitUntil( [&]() { return !dag_syncer_->IsOnBlackList( arming_peer ); },
                                 std::chrono::milliseconds( 5000 ) ) )
             << "blacklist entry never expired under the flat test backoff";
         // Past the expiry-bump the passing poll just wrote.
-        std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+        clock_.advance( std::chrono::milliseconds( 150 ) );
 
         std::atomic<bool>                    first_done{ false };
         boost::optional<outcome::result<std::shared_ptr<ipfs_lite::ipld::IPLDNode>>> first_result;
@@ -1252,14 +1263,18 @@ namespace sgns::crdt
         const GraphsyncDAGSyncer::PeerKey serving_key = 0;
         dag_syncer_->AddRoute( cid, serving_peer, makeAddresses( 4420 ) );
 
-        // One blacklist event under the flat 100 ms override: every fetcher
-        // attempt before the window expires fails fast with
-        // ALL_ROUTES_EXHAUSTED (the admission gate skips P); the first
-        // attempt AFTER expiry renews the window (backoff_attempts++ /
-        // timestamp=now) and ADMITS the retry - the CR-01 defect window is
-        // the delivery landing inside that renewed admission.
+        // One blacklist event under the flat 100 ms override: an attempt
+        // before the window expires fails fast with ALL_ROUTES_EXHAUSTED
+        // (the admission gate skips P); the first attempt AFTER expiry
+        // renews the window (backoff_attempts++ / timestamp=now) and ADMITS
+        // the retry - the CR-01 defect window is the delivery landing
+        // inside that renewed admission. The clock advance carries the
+        // window past the override so the first fetcher attempt IS the
+        // post-expiry admitting attempt (the release previously rode wall
+        // time; expiry is ManualClock-driven since the 02-01 migration).
         BlacklistBackoffGuard backoff_guard( 100 );
         dag_syncer_->AddToBlackList( serving_peer );
+        clock_.advance( std::chrono::milliseconds( 150 ) );
 
         std::atomic<bool>       fetch_success{ false };
         boost::optional<NodeResult> fetch_result;
@@ -1586,10 +1601,10 @@ namespace sgns::crdt
     // tie-break only matters for equal scores).
     TEST_F( GraphsyncDAGSyncerTest, OrderingPrefersProvenPeer )
     {
-        // Flat 100 ms backoff for A's release: the ~100 ms CV-paced scenario
-        // cycles between A's failure and the ordering walk hold the release
-        // deterministically above the override (the expiry branch of
-        // IsOnBlackList frees the peer for retry within the test window).
+        // Flat 100 ms backoff for A's release: the clock advance below the
+        // walk carries the release deterministically past the override (the
+        // expiry branch of IsOnBlackList frees the peer for retry - the
+        // 02-01 conversion of the old CV-paced wall-time release).
         BlacklistBackoffGuard backoff_guard( 100 );
 
         const auto peer_a = makePeerId( 0xC1 );
@@ -1612,6 +1627,12 @@ namespace sgns::crdt
         const auto cid_o  = node_o->getCID();
         dag_syncer_->AddRoute( cid_o, peer_a, makeAddresses( 4451 ) );
         dag_syncer_->AddRoute( cid_o, peer_b, makeAddresses( 4452 ) );
+
+        // A's release (02-01): the flat override window is carried past on
+        // the injected clock so the failover dial's admission gate finds the
+        // entry expired - previously the ~100 ms CV-paced walk cycles held
+        // the release past the override on wall time.
+        clock_.advance( std::chrono::milliseconds( 150 ) );
 
         std::atomic<bool>       done{ false };
         boost::optional<NodeResult> result;
@@ -1664,6 +1685,11 @@ namespace sgns::crdt
         dag_syncer_->AddRoute( cid_o, peer_bad, makeAddresses( 4463 ) );
         dag_syncer_->AddRoute( cid_o, peer_unknown, makeAddresses( 4464 ) );
         dag_syncer_->AddRoute( cid_o, peer_good, makeAddresses( 4465 ) );
+
+        // The bad peer's release (02-01): carried past the flat override on
+        // the injected clock so the walk's last-candidate admission gate
+        // finds the entry expired (previously wall time carried it).
+        clock_.advance( std::chrono::milliseconds( 150 ) );
 
         std::atomic<bool>       done{ false };
         boost::optional<NodeResult> result;
@@ -1731,6 +1757,12 @@ namespace sgns::crdt
         dag_syncer_->AddRoute( cid_s1, peer_good, makeAddresses( 4426 ) );
         dag_syncer_->AddRoute( cid_s1, peer_unknown3, makeAddresses( 4427 ) );
 
+        // The bad peer's release (02-01): carried past the flat override on
+        // the injected clock (previously the CV-paced walk cycles carried it
+        // on wall time) - the advance does not itself read the clock, so the
+        // counting section below stays exact.
+        clock_.advance( std::chrono::milliseconds( 150 ) );
+
         // The counting clock goes in AFTER seeding (the seeds' serve /
         // dial-failure events legitimately read the clock), with the
         // counter reset around the measured getNode.
@@ -1758,11 +1790,15 @@ namespace sgns::crdt
         }
         ASSERT_TRUE( result.has_value() && result.value().has_failure() );
 
-        // The injected clock was invoked EXACTLY once - the sort's
-        // snapshot read. The pre-CR-04 comparator read it once per
-        // ReliabilityScore call (at least 2 x (5-1) times for five
-        // candidates).
-        EXPECT_EQ( clockInvocations(), 1 )
+        // The injected clock was invoked EXACTLY 7 times, every one accounted
+        // for: 1 = the sort's single snapshot read (the CR-04 core); 5 = the
+        // RecordCIDFailure epoch reads for the five RS_TIMEOUT walk terminals;
+        // 1 = the bad peer's IsOnBlackList admission check - both of those
+        // families moved onto the injected clock by the 02-01 timestamp
+        // migration. The pre-CR-04 comparator read the clock once per
+        // ReliabilityScore call (at least 2 x (5-1) MORE, on top of these
+        // seven).
+        EXPECT_EQ( clockInvocations(), 7 )
             << "the route sort re-read the injected clock (per-comparison reads, CR-04)";
 
         const auto order = requestPeersFor( cid_s1 );
@@ -1798,6 +1834,12 @@ namespace sgns::crdt
         dag_syncer_->AddRoute( cid_s2, peer_a, makeAddresses( 4435 ) );
         dag_syncer_->AddRoute( cid_s2, peer_b, makeAddresses( 4436 ) );
         dag_syncer_->AddRoute( cid_s2, peer_c, makeAddresses( 4437 ) );
+
+        // A's and C's releases (02-01): both connection-failure seeds
+        // blacklisted their peers; the advance carries both windows past
+        // the flat override so the walk's admission gates admit them
+        // (previously the CV-paced walk cycles carried the releases).
+        clock_.advance( std::chrono::milliseconds( 150 ) );
 
         // The mutation hammer: serve events for B's registry key land on a
         // background thread while the walk runs (B's score crossing 0.5
@@ -1878,6 +1920,11 @@ namespace sgns::crdt
         dag_syncer_->AddRoute( cid_s2b, peer_a2, makeAddresses( 4445 ) );
         dag_syncer_->AddRoute( cid_s2b, peer_b2, makeAddresses( 4446 ) );
         dag_syncer_->AddRoute( cid_s2b, peer_c2, makeAddresses( 4447 ) );
+
+        // A2's and C2's releases (02-01): the same advance idiom as the
+        // hammered section - both seeds blacklisted their peers, and the
+        // walk must dial all three candidates.
+        clock_.advance( std::chrono::milliseconds( 150 ) );
 
         std::atomic<bool>       done3{ false };
         boost::optional<NodeResult> result3;
@@ -2025,7 +2072,7 @@ namespace sgns::crdt
 
     // REL-02 (SC#4, the unfetchability guard): a CID whose SOLE route is a
     // peer that is BOTH connection-blacklisted and CID-suppressed must
-    // still be fetched once the suppression (real 4 s
+    // still be fetched once the suppression (4 s
     // CID_FAILURE_SUPPRESSION expiry) and the backoff release both elapse
     // - with ordering, connection-blacklisting, and CID-suppression all
     // simultaneously active. The sort is advisory-only: it reorders the
@@ -2033,12 +2080,13 @@ namespace sgns::crdt
     //
     // Layer construction: getNode #1 fails with a connection-class status
     // (the blacklist layer); once the flat 100 ms backoff releases, a
-    // retry fails with a content-class status (the real 4 s per-CID
-    // suppression layer); the fetch loop then retries until the
-    // suppression expires and the sole route is re-dialed. Sequenced last:
-    // ~4-6 s of real time (Pitfall 6, documented and accepted - the
-    // suppression clock has no test override, by design; the ~5 s
-    // suppression expiry is the only real-time cost of this test).
+    // retry fails with a content-class status (the 4 s per-CID suppression
+    // layer); the fetch loop then retries until the suppression expires
+    // and the sole route is re-dialed. Since the 02-01 timestamp
+    // migration, BOTH windows elapse on the injected clock (advance past
+    // the flat override, then advance past the 4 s suppression) - zero
+    // real-time cost; the deadline-bounded retry loops stay as the safety
+    // net.
     TEST_F( GraphsyncDAGSyncerTest, SoleRouteBlacklistedPeerStillFetchable )
     {
         BlacklistBackoffGuard backoff_guard( 100 );
@@ -2054,6 +2102,12 @@ namespace sgns::crdt
         const auto blacklist_snapshot = dag_syncer_->GetBlacklistSnapshot( peer );
         EXPECT_GE( blacklist_snapshot.failures, 1 ) << "the sole-route peer was never blacklisted";
         EXPECT_FALSE( blacklist_snapshot.ever_connected );
+
+        // The blacklist release (02-01): the flat override window is
+        // carried past on the injected clock so the first retry's admission
+        // gate finds the entry expired (previously wall time carried the
+        // release).
+        clock_.advance( std::chrono::milliseconds( 150 ) );
 
         // Layer 2 - the real CID suppression: retry until the released
         // blacklist lets a request through, then fail it content-class.
@@ -2088,8 +2142,12 @@ namespace sgns::crdt
         EXPECT_TRUE( dag_syncer_->ReliabilityScore( 0 ) < 0.5 )
             << "the sole-route peer must rank known-bad while suppressed (ordering is active)";
 
-        // Layer 3 - the fetch: retry until the suppression expires (~4 s
-        // real) AND the backoff window admits the dial, then deliver.
+        // Layer 3 - the fetch: retry until the suppression expires (4 s,
+        // carried on the injected clock) AND the backoff window admits the
+        // dial, then deliver. The 5 s advance clears both: the suppression
+        // recorded at the current clock and the renewed admission window
+        // the Layer-2 retry wrote.
+        clock_.advance( std::chrono::seconds( 5 ) );
         NodeResult fetch_result = outcome::failure( GraphsyncDAGSyncer::Error::ROUTE_NOT_FOUND );
         bool       fetched      = false;
         {
