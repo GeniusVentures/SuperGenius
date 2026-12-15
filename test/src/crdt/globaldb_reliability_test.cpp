@@ -499,6 +499,20 @@ TEST_F( GlobaldbReliabilityTest, FailoverCreditRealSwarm )
         nullptr );
 
     // The failover credit assertions, read through the pure snapshots.
+    // Exact-count ground truth (02-02, D-16): the three variability levers
+    // are controlled by construction - (i) gossip mesh-join announcement
+    // redelivery is inert post-convergence (the convergence wait above
+    // observed value + seal + head, so any re-enqueue is gated by the
+    // pending_jobs_ state and the IsCIDInCache restart branch - the block
+    // is already in hand), (ii) the rebroadcast backstop is a 60 s-class
+    // cadence that cannot fire inside this scenario's 25 s WAIT_TIMEOUT
+    // bounds, and (iii) the failed-root retry ladder never arms - the live
+    // route arrives with the announcement that triggers the first enqueue,
+    // so the first getNode pass contains both routes and completes (no
+    // MarkJobFailed, no failedRootRetries_ entry). The one scripted pass
+    // therefore dials the dead peer once (fast loopback refusal,
+    // connection-class failure), fails over to the live peer, and serves
+    // the block exactly once.
     const auto stats   = joinerSyncer->GetPeerStatsSnapshot();
     const auto liveKey = sgns::crdt::GraphsyncDAGSyncerTest::KeyOfPeer( *joinerSyncer, livePeer );
     const auto deadKey = sgns::crdt::GraphsyncDAGSyncerTest::KeyOfPeer( *joinerSyncer, deadPeer );
@@ -509,21 +523,28 @@ TEST_F( GlobaldbReliabilityTest, FailoverCreditRealSwarm )
     // whose request was answered, never on the route-list first entry).
     const auto liveStats = stats.find( *liveKey );
     ASSERT_TRUE( liveStats != stats.end() );
-    EXPECT_GE( liveStats->second.blocks_served, 1U );
+    EXPECT_EQ( liveStats->second.dial_attempts, 1U )
+        << "live: the single failover pass dialed it once";
+    EXPECT_EQ( liveStats->second.blocks_served, 1U )
+        << "live: one announced root, one delivered block, exactly-once credit";
 
     // The fabricated peer was genuinely tried first (the bounded-dials
     // baseline for the fleet: one dial, then failover) - and it accumulated
     // no serve credit.
     const auto deadStats = stats.find( *deadKey );
     ASSERT_TRUE( deadStats != stats.end() );
-    EXPECT_GE( deadStats->second.dial_attempts, 1U );
+    EXPECT_EQ( deadStats->second.dial_attempts, 1U )
+        << "dead: one dial in the single pass, then the fast loopback refusal";
+    EXPECT_EQ( deadStats->second.dial_failures, 1U )
+        << "dead: one connection-class failure blacklisted it";
     EXPECT_EQ( deadStats->second.blocks_served, 0U );
 
     // ...and no connection credit anywhere: the blacklist snapshot shows the
     // fabricated peer never connected (ATTR-02), only failed.
     const auto deadBlacklist = joinerSyncer->GetBlacklistSnapshot( deadPeer );
     EXPECT_FALSE( deadBlacklist.ever_connected );
-    EXPECT_GE( deadBlacklist.failures, 1U );
+    EXPECT_EQ( deadBlacklist.failures, 1U )
+        << "dead: one BlackListPeer call - the single scripted failure";
 }
 
 /// SC#2/ATTR-03 real-swarm proof: after a served parent block, the joiner's
@@ -658,8 +679,21 @@ TEST_F( GlobaldbReliabilityTest, ChildRoutesRealSwarm )
         "joiner completed the subtree walk and converged on the chained head",
         nullptr );
 
-    // The whole chain was served by the live peer (exactly-once per block).
-    EXPECT_GE( GlobaldbReliabilityTest::blocksServedOf( *joinerSyncer, livePeer ), 3U );
+    // The whole chain was served by the live peer (exactly-once per
+    // block). Exact-count ground truth (02-02, D-16): the same three
+    // variability levers are controlled by construction as in
+    // FailoverCreditRealSwarm above - mesh-join announcement redelivery
+    // is this scenario's own driver and is cache-gated post-convergence,
+    // the rebroadcast backstop is a 60 s-class cadence outside the 25 s
+    // WAIT_TIMEOUT bounds, and no job failed so the retry ladder never
+    // armed. The single DAG worker serializes the root jobs and every
+    // getNode checks the cache first, so each of the three chain blocks
+    // (a, b, c) is dialed and served exactly once regardless of which
+    // job's walk reaches it first.
+    EXPECT_EQ( GlobaldbReliabilityTest::dialAttemptsOf( *joinerSyncer, livePeer ), 3U )
+        << "live: one dial per chain block";
+    EXPECT_EQ( GlobaldbReliabilityTest::blocksServedOf( *joinerSyncer, livePeer ), 3U )
+        << "live: one serve credit per chain block (exactly-once)";
 
     // The fabricated peer was never dialed anywhere in this scenario: the
     // child fetches never had it in their route lists, and the head's own
@@ -668,7 +702,10 @@ TEST_F( GlobaldbReliabilityTest, ChildRoutesRealSwarm )
     // route-first entry - the designed REL-02 demotion). Subtree
     // fetchability independent of any dead peer's dialability (ATTR-03).
     EXPECT_EQ( GlobaldbReliabilityTest::dialAttemptsOf( *joinerSyncer, deadPeer ), 0U );
-    EXPECT_FALSE( joinerSyncer->GetBlacklistSnapshot( deadPeer ).ever_connected );
+    const auto deadBlacklist = joinerSyncer->GetBlacklistSnapshot( deadPeer );
+    EXPECT_EQ( deadBlacklist.failures, 0U )
+        << "dead: zero dials leave zero blacklist entries - never blamed";
+    EXPECT_FALSE( deadBlacklist.ever_connected );
 }
 
 /// SC#1..SC#5 integration proof: a fresh joiner converges end-to-end through
