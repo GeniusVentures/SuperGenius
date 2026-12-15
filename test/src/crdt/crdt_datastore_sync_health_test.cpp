@@ -1,7 +1,8 @@
 /**
  * @file       crdt_datastore_sync_health_test.cpp
  * @brief      Job-level observability unit suite for CrdtDatastore
- *             (dagsync-reliability plan 01-03, OBS-01/OBS-02).
+ *             (dagsync-reliability plan 01-03, OBS-01/OBS-02) plus the
+ *             job-level exact-count ground-truth scenario (plan 02-02).
  *
  * Fixture recipe: one GossipPubSub per fixture supplies the real libp2p
  * host GraphsyncDAGSyncer::StartSync requires; an in-memory
@@ -786,5 +787,248 @@ namespace sgns::crdt
         const auto health = crdt_datastore_->GetSyncHealth();
         EXPECT_EQ( health.given_up, 0 ) << "the entry left the given-up terminal";
         EXPECT_EQ( health.given_up_total, 1 ) << "the cumulative counter is preserved across the recovery";
+    }
+
+    // SC#3/D-16 (02-02): the job-level ground-truth scenario - one
+    // controlled scenario, one snapshot, every SyncHealth field asserted
+    // == against the scenario's derived ground truth. Four roots cover
+    // the full failure-reason taxonomy plus one success: R0 served
+    // through the live peer, R1 no-route, R2 all-peers-exhausted driven
+    // to the given-up terminal, R3 in-flight-blocked. The scripted
+    // counts: two dials (R0's live serve + R2's dead connection
+    // failure), one no-route terminal, one in-flight-blocked pre-check,
+    // three retained failure records, one give-up. All reads through
+    // GetSyncHealth / GetJobStatus / the dagsyncer's pure snapshots -
+    // log lines are never part of the validation (D-16, T-02-04).
+    TEST_F( CrdtDatastoreSyncHealthTest, SyncHealthGroundTruthExactCounts )
+    {
+        // Zero baseline (the GetSyncHealthPureSnapshot shape): the fresh
+        // fixture's health reads all-zero counters and empty records
+        // before any scenario runs.
+        {
+            const auto baseline = crdt_datastore_->GetSyncHealth();
+            EXPECT_EQ( baseline.pending, 0 );
+            EXPECT_EQ( baseline.completed, 0 );
+            EXPECT_EQ( baseline.failed, 0 );
+            EXPECT_EQ( baseline.retrying, 0 );
+            EXPECT_EQ( baseline.given_up, 0 );
+            EXPECT_EQ( baseline.given_up_total, 0 );
+            EXPECT_EQ( baseline.rollup_count, 0 );
+            EXPECT_EQ( baseline.skip_counters.no_route, 0 );
+            EXPECT_EQ( baseline.skip_counters.in_flight_blocked, 0 );
+            EXPECT_EQ( baseline.skip_counters.skipped_blacklist, 0 );
+            EXPECT_EQ( baseline.skip_counters.skipped_cid_suppression, 0 );
+            EXPECT_EQ( baseline.skip_counters.budget_exhausted, 0 );
+            EXPECT_TRUE( baseline.peer_stats.empty() );
+            EXPECT_TRUE( baseline.failure_records.empty() );
+        }
+
+        std::chrono::milliseconds waited( 0 );
+
+        // ---- Root R0 (served through the live peer): completed == 1 ----
+        // The success root's content must parse as a CRDT Delta
+        // (ProcessNode's GetDeltaFromNode) - the
+        // GivenUpRootRecoversViaRebroadcast shape.
+        auto        delta_r0   = std::make_shared<CrdtDatastore::Delta>();
+        auto        element_r0 = delta_r0->add_elements();
+        element_r0->set_key( "ground-truth-served" );
+        delta_r0->set_priority( 1 );
+        const auto served_node = makeLeafNode( delta_r0->SerializeAsString() );
+        const auto cid_r0      = served_node->getCID();
+        const auto live_peer   = makePeerId( 0xB2 );
+        dag_syncer_->AddRoute( cid_r0, live_peer, makeAddresses( 4621 ) );
+        {
+            ThreadJoinGuard server_guard( std::thread( [&]()
+                                                        {
+                                                            if ( waitUntil(
+                                                                     [&]() { return countRequestsFor( cid_r0 ) >= 1; },
+                                                                     std::chrono::milliseconds( 15000 ) ) )
+                                                            {
+                                                                fake_graphsync_->deliverBlock( cid_r0,
+                                                                                               served_node->serialize() );
+                                                                fake_graphsync_->completeRequest( cid_r0 );
+                                                            }
+                                                        } ) );
+            announceRootCID( cid_r0 );
+            ASSERT_WAIT_FOR_CONDITION(
+                [&]()
+                {
+                    auto status = crdt_datastore_->GetJobStatus( cid_r0 );
+                    return status.has_value() && status.value() == CrdtDatastore::JobStatus::COMPLETED;
+                },
+                std::chrono::milliseconds( 15000 ),
+                "ground truth: the served root never completed",
+                &waited );
+        }
+
+        // ---- Root R2 (all-peers-exhausted, then given-up) ----
+        // A route to a fabricated dead peer whose request fails with
+        // RS_CANNOT_CONNECT: the worker's fetch dials it once, the
+        // connection-class terminal blacklists it, and with no other
+        // candidate getNode returns ALL_ROUTES_EXHAUSTED - the exact
+        // reason string asserted below.
+        auto       exhausted_node = makeLeafNode( "ground-truth-exhausted-payload" );
+        const auto cid_r2         = exhausted_node->getCID();
+        const auto dead_peer      = makePeerId( 0xB4 );
+        dag_syncer_->AddRoute( cid_r2, dead_peer, makeAddresses( 4622 ) );
+        announceRootCID( cid_r2 );
+        ASSERT_TRUE( waitUntil( [&]() { return countRequestsFor( cid_r2 ) >= 1; },
+                                std::chrono::milliseconds( 10000 ) ) )
+            << "ground truth: the dead peer's request never issued";
+        fake_graphsync_->failRequest( cid_r2, FakeGraphsync::ResponseStatusCode::RS_CANNOT_CONNECT );
+        ASSERT_WAIT_FOR_CONDITION(
+            [&]()
+            {
+                const auto health = crdt_datastore_->GetSyncHealth();
+                const auto it     = health.failure_records.find( cid_r2 );
+                return it != health.failure_records.end() && it->second.attempts >= 1;
+            },
+            std::chrono::milliseconds( 10000 ),
+            "ground truth: the all-exhausted failure record never landed",
+            &waited );
+        // Ladder attempts 2 through 9 via the sanctioned seam: the 9th
+        // exceeds MAX_FAILED_ROOT_RETRIES (8) - the real failure already
+        // placed ladder attempt 1 (MarkJobFailed's schedule_retry), so
+        // eight seam calls reach the terminal (the
+        // GivenUpRootRecoversViaRebroadcast idiom, whose "attempts 2
+        // through 9" comment counts ladder attempts, not seam calls). The
+        // dead peer stays undialed: the ladder is seam-driven (no
+        // re-fetch ever runs), and even a live retry would skip the
+        // blacklisted peer under the frozen fixture clock.
+        for ( int attempt = 0; attempt < 8; ++attempt )
+        {
+            CrdtDatastore::ScheduleFailedRootRetryForTest( *crdt_datastore_, cid_r2 );
+        }
+
+        // ---- Root R1 (no route entries): the no-route terminal ----
+        auto       no_route_node = makeLeafNode( "ground-truth-job-no-route-payload" );
+        const auto cid_r1        = no_route_node->getCID(); // never routed anywhere
+        announceRootCID( cid_r1 );
+        ASSERT_WAIT_FOR_CONDITION(
+            [&]()
+            {
+                const auto health = crdt_datastore_->GetSyncHealth();
+                const auto it     = health.failure_records.find( cid_r1 );
+                return it != health.failure_records.end() && it->second.attempts >= 1;
+            },
+            std::chrono::milliseconds( 10000 ),
+            "ground truth: the no-route failure record never landed",
+            &waited );
+
+        // ---- Root R3 (in-flight-blocked): the pre-check terminal ----
+        auto       inflight_node = makeLeafNode( "ground-truth-job-inflight-payload" );
+        const auto cid_r3        = inflight_node->getCID();
+        const auto third_peer    = makePeerId( 0xB6 );
+        dag_syncer_->AddRoute( cid_r3, third_peer, makeAddresses( 4623 ) );
+        // The vendored one-in-flight guard shape: the scripted IN_PROGRESS
+        // state blocks the worker's fetch before any dial (D-01/D-02).
+        fake_graphsync_->setRequestState( cid_r3, FakeGraphsync::RequestState::IN_PROGRESS );
+        announceRootCID( cid_r3 );
+        ASSERT_WAIT_FOR_CONDITION(
+            [&]()
+            {
+                const auto health = crdt_datastore_->GetSyncHealth();
+                const auto it     = health.failure_records.find( cid_r3 );
+                return it != health.failure_records.end() && it->second.attempts >= 1;
+            },
+            std::chrono::milliseconds( 10000 ),
+            "ground truth: the in-flight-blocked failure record never landed",
+            &waited );
+
+        // ---- The one-surface assertion block (D-16): one snapshot read,
+        //      every field == the scenario's derived ground truth ----
+        {
+            auto status_r2 = crdt_datastore_->GetJobStatus( cid_r2 );
+            ASSERT_TRUE( status_r2.has_value() ) << "the given-up terminal must read as a job status";
+            EXPECT_EQ( status_r2.value(), CrdtDatastore::JobStatus::GIVEN_UP )
+                << "R2: the ladder's 9th attempt flipped the root to the give-up terminal";
+
+            const auto health = crdt_datastore_->GetSyncHealth();
+            EXPECT_EQ( health.pending, 0 ) << "no root sits in PENDING at the final read";
+            EXPECT_EQ( health.completed, 1 ) << "R0: the one served root completed";
+            EXPECT_EQ( health.failed, 2 ) << "R1 and R3: the two still-retrying FAILED roots";
+            EXPECT_EQ( health.retrying, 2 )
+                << "R1's and R3's first ladder attempts; R2's entry was erased at give-up";
+            EXPECT_EQ( health.given_up, 1 ) << "R2: the one give-up terminal";
+            EXPECT_EQ( health.given_up_total, 1 ) << "the monotonic give-up counter";
+            EXPECT_EQ( health.rollup_count, 0 )
+                << "the frozen clock never crosses the 60 s rollup interval (the "
+                   "RollupEmitsOnCadence contrast)";
+
+            EXPECT_EQ( health.skip_counters.no_route, 1 ) << "R1: one zero-route getNode terminal";
+            EXPECT_EQ( health.skip_counters.in_flight_blocked, 1 )
+                << "R3: one scripted IN_PROGRESS pre-check observation";
+            EXPECT_EQ( health.skip_counters.skipped_blacklist, 0 )
+                << "no re-fetch ever observed the blacklisted dead peer (the ladder was "
+                   "seam-driven)";
+            EXPECT_EQ( health.skip_counters.skipped_cid_suppression, 0 )
+                << "no content-class failure was recorded (R2's terminal is connection-class)";
+            EXPECT_EQ( health.skip_counters.budget_exhausted, 0 )
+                << "no fetch reached the total fetch budget";
+
+            ASSERT_EQ( health.peer_stats.size(), 2U )
+                << "exactly the live and dead peers own stats entries (the no-route and "
+                   "in-flight roots touch no peers)";
+            const auto &live_entry = health.peer_stats.at( 0 );
+            EXPECT_EQ( live_entry.dial_attempts, 1 ) << "live: R0's one fetch dialed it once";
+            EXPECT_EQ( live_entry.dial_failures, 0 ) << "live: its request completed";
+            EXPECT_EQ( live_entry.blocks_served, 1 ) << "live: R0's one delivered block";
+            const auto &dead_entry = health.peer_stats.at( 1 );
+            EXPECT_EQ( dead_entry.dial_attempts, 1 ) << "dead: R2's one fetch dialed it once";
+            EXPECT_EQ( dead_entry.dial_failures, 1 ) << "dead: R2's one connection-class failure";
+            EXPECT_EQ( dead_entry.blocks_served, 0 ) << "dead: the failed request never delivered";
+
+            ASSERT_EQ( health.failure_records.size(), 3U ) << "R1, R2, and R3 own records";
+            {
+                const auto &record = health.failure_records.at( cid_r1 );
+                EXPECT_TRUE( record.error ) << "R1: the record must carry a concrete reason";
+                EXPECT_EQ( record.error.message(), std::string( "No route to find the CID" ) )
+                    << "R1: the exact no-route reason string Phase 1 pinned";
+                EXPECT_EQ( record.attempts, 1 )
+                    << "R1: one real failure (the seam never touches failure records)";
+                EXPECT_NE( record.first_failure, std::chrono::steady_clock::time_point{} )
+                    << "R1: first_failure must be a valid timestamp";
+                EXPECT_EQ( record.first_failure, record.last_failure )
+                    << "R1: one failure writes both timestamps from the same now() read";
+            }
+            {
+                const auto &record = health.failure_records.at( cid_r2 );
+                EXPECT_TRUE( record.error ) << "R2: the record must carry a concrete reason";
+                EXPECT_EQ( record.error.message(),
+                           std::string( "All routes to the CID were exhausted (every candidate was "
+                                        "skipped or failed)" ) )
+                    << "R2: the exact all-exhausted reason string Phase 1 pinned";
+                EXPECT_EQ( record.attempts, 1 )
+                    << "R2: the give-up was seam-driven - MarkJobFailedLocked is the only attempts "
+                       "increment site and ran once (the non-empty-reason rule then retains the "
+                       "captured error untouched)";
+                EXPECT_NE( record.first_failure, std::chrono::steady_clock::time_point{} )
+                    << "R2: first_failure must be a valid timestamp";
+            }
+            {
+                const auto &record = health.failure_records.at( cid_r3 );
+                EXPECT_TRUE( record.error ) << "R3: the record must carry a concrete reason";
+                EXPECT_EQ( record.error.message(),
+                           std::string( "A request for this CID is already in flight (the peer was "
+                                        "not tried)" ) )
+                    << "R3: the exact in-flight reason string Phase 1 pinned";
+                EXPECT_EQ( record.attempts, 1 ) << "R3: one real failure";
+                EXPECT_NE( record.first_failure, std::chrono::steady_clock::time_point{} )
+                    << "R3: first_failure must be a valid timestamp";
+            }
+        }
+
+        // The dagsyncer's pure snapshots complete the cross-layer ground
+        // truth (never IsOnBlackList in an assertion - D-16/T-02-04).
+        {
+            const auto dead_snapshot = dag_syncer_->GetBlacklistSnapshot( dead_peer );
+            EXPECT_EQ( dead_snapshot.failures, 1 )
+                << "dead: one BlackListPeer call from R2's connection-class failure";
+            EXPECT_FALSE( dead_snapshot.ever_connected ) << "dead: the dial never succeeded";
+            const auto third_snapshot = dag_syncer_->GetBlacklistSnapshot( third_peer );
+            EXPECT_EQ( third_snapshot.failures, 0 )
+                << "third peer: accounting, never blame (D-03) - the pre-check never dialed it";
+            EXPECT_FALSE( third_snapshot.ever_connected ) << "third peer: the default snapshot";
+        }
     }
 } // namespace sgns::crdt
