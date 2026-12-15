@@ -1205,7 +1205,13 @@ namespace sgns::crdt
                     {
                         std::lock_guard lock( dagWorkerMutex_ );
                         auto            it = pending_jobs_.find( bCastHeadCID );
-                        if ( it != pending_jobs_.end() && it->second == JobStatus::FAILED )
+                        // CR-02: GIVEN_UP is restartable by rebroadcast exactly as
+                        // FAILED is - the give-up design's stated backstop. The
+                        // cumulative given_up_total counter is deliberately NOT
+                        // reset (it counts historical give-ups); the current-state
+                        // given_up count drops as the entry leaves the terminal.
+                        if ( it != pending_jobs_.end()
+                             && ( it->second == JobStatus::FAILED || it->second == JobStatus::GIVEN_UP ) )
                         {
                             pending_jobs_.erase( it );
                             // A fresh broadcast restarts the local retry budget.
