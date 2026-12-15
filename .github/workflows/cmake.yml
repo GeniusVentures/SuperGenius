@@ -579,6 +579,17 @@ jobs:
         working-directory: ${{ github.workspace }}/SuperGenius/${{ env.BUILD_DIRECTORY }}
         id: create-release-tag
         shell: bash
+        env:
+          # GeniusWallet 1b3ac32 (#300) / SuperGenius 475aa32bd precedent:
+          # gh release delete/view/create are same-repo Contents operations
+          # covered by the workflow-level `permissions: contents: write` -
+          # the ephemeral GITHUB_TOKEN replaces the job-level GNUS_TOKEN_1
+          # PAT, which 403s on release creation. The git push/tag commands
+          # are unaffected: they authenticate via the checkout-persisted
+          # default GITHUB_TOKEN credential (no token: override on
+          # actions/checkout), not this env. The job-level GH_TOKEN stays
+          # GNUS_TOKEN_1 for the cross-repo thirdparty/zkLLVM downloads.
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$IS_TAG" != true ] && gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Deleting existing release/tag $RELEASE_TAG..."
@@ -599,6 +610,10 @@ jobs:
         if: ${{ env.RELEASE == 'true' }}
         working-directory: ${{ github.workspace }}/SuperGenius/${{ env.BUILD_DIRECTORY }}
         shell: bash
+        env:
+          # Same-repo Contents operation - GITHUB_TOKEN covers it via the
+          # workflow-level contents: write. See the create-release-tag note.
+          GH_TOKEN: ${{ github.token }}
         run: gh release upload "$RELEASE_TAG" "$FILE_NAME" --clobber
 
       - name: Restore CTest cost data
