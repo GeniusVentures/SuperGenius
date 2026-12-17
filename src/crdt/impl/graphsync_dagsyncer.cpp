@@ -285,11 +285,18 @@ namespace sgns::crdt
             routes.push_back( peerKey );
         }
 
-        logger_->debug( "Added route for CID {} to peer {} (key {}, route_count={})",
-                        cid.toString().value(),
-                        peer.toBase58(),
-                        peerKey,
-                        routes.size() );
+        // 03-early-analysis (2026-12-16): announcement redelivery re-invokes
+        // AddRoute for already-routed CIDs at ~9 passes/s; the unconditional
+        // debug line produced 99.7% of a 6.6 MB/s log firehose. Demoted to
+        // trace behind a level guard so no-op re-adds cost nothing at debug.
+        if ( logger_->level() <= spdlog::level::trace )
+        {
+            logger_->trace( "Added route for CID {} to peer {} (key {}, route_count={})",
+                            cid.toString().value(),
+                            peer.toBase58(),
+                            peerKey,
+                            routes.size() );
+        }
     }
 
     void GraphsyncDAGSyncer::InheritRoutes( const CID &parent, const CID &child )
