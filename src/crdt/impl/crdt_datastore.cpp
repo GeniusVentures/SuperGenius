@@ -1845,7 +1845,11 @@ namespace sgns::crdt
                 continue;
             }
 
-            auto broadcastResult = Broadcast( it->second, topic_name, peerInfo );
+            // Joiner-directed (sole caller: GlobalDB::RequestHeadBroadcast,
+            // the signed HeadRequest response): force past the change gate,
+            // rate-limited per topic inside Broadcast so concurrent requesters
+            // amortize into one publish per window.
+            auto broadcastResult = Broadcast( it->second, topic_name, peerInfo, /*force_broadcast=*/true );
             if ( broadcastResult.has_failure() )
             {
                 logger_->error( "BroadcastHeadsForTopics: Broadcast failed for topic {}", topic_name );
@@ -2007,7 +2011,8 @@ namespace sgns::crdt
 
     outcome::result<void> CrdtDatastore::Broadcast( const std::unordered_set<CID>          &cids,
                                                     const std::string                      &topic,
-                                                    boost::optional<libp2p::peer::PeerInfo> peerInfo )
+                                                    boost::optional<libp2p::peer::PeerInfo> peerInfo,
+                                                    bool                                    force_broadcast )
     {
         if ( !broadcast_enabled_ )
         {
@@ -2026,12 +2031,38 @@ namespace sgns::crdt
             return outcome::success();
         }
 
-        // Change gate: skip re-publishing a head set identical to this topic's
-        // last SUCCESSFUL broadcast (both the rebroadcast timer and the write-event
-        // path land here). The hash is recorded only after the broadcaster accepted
-        // the payload, so a failed send retries on the next tick.
         const uint64_t head_hash = HashHeadSet( topic, cids );
+        if ( force_broadcast )
         {
+            // Joiner pull (sole caller chain: BroadcastHeadsForTopics <-
+            // GlobalDB::RequestHeadBroadcast <- the signed HeadRequest
+            // handler): bypasses the change gate, but is rate-limited per
+            // topic so N concurrent requesters amortize into one publish.
+            // The default 60 s window is shorter than gossip's
+            // message_cache_lifetime (2 min), so a suppressed requester is
+            // still served by the recent copy replaying from mesh mcaches;
+            // a parked client's retry loop re-pulls after expiry otherwise.
+            // Aggregate bound: M servers x 1 publish per window = the
+            // pre-gate heartbeat baseline, only while clients actually pull.
+            std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+            const auto                  now  = std::chrono::steady_clock::now();
+            const auto                  last = lastForcedBroadcastTime_.find( topic );
+            if ( last != lastForcedBroadcastTime_.end()
+                 && ( now - last->second ) < forcedBroadcastMinInterval_ )
+            {
+                logger_->debug( "{}: forced broadcast for topic {} suppressed (last forced {} s ago)",
+                                __func__,
+                                topic,
+                                std::chrono::duration_cast<std::chrono::seconds>( now - last->second ).count() );
+                return outcome::success();
+            }
+        }
+        else
+        {
+            // Change gate: skip re-publishing a head set identical to this topic's
+            // last SUCCESSFUL broadcast (both the rebroadcast timer and the write-event
+            // path land here). The hash is recorded only after the broadcaster accepted
+            // the payload, so a failed send retries on the next tick.
             std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
             const auto                  it = lastBroadcastHeadHash_.find( topic );
             if ( ( it != lastBroadcastHeadHash_.end() ) && ( it->second == head_hash ) )
@@ -2056,8 +2087,18 @@ namespace sgns::crdt
         {
             std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
             lastBroadcastHeadHash_[topic] = head_hash;
+            if ( force_broadcast )
+            {
+                lastForcedBroadcastTime_[topic] = std::chrono::steady_clock::now();
+            }
         }
         return outcome::success();
+    }
+
+    void CrdtDatastore::SetForcedBroadcastMinIntervalForTest( std::chrono::steady_clock::duration interval )
+    {
+        std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+        forcedBroadcastMinInterval_ = interval;
     }
 
     outcome::result<std::shared_ptr<CrdtDatastore::IPLDNode>> CrdtDatastore::CreateIPLDNode(

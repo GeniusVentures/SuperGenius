@@ -610,11 +610,19 @@ namespace sgns::crdt
          * @param[in] cids The list of CIDs to broadcast.
          * @param[in] topic The topic to broadcast to.
          * @param[in] peerInfo Optional peer info to avoid repeated GetPeerInfo calls.
+         * @param[in] force_broadcast Bypass the change gate (joiner pulls only:
+         *            BroadcastHeadsForTopics <- RequestHeadBroadcast). Rate-limited
+         *            per topic inside - at most one forced publish per window.
          * @return outcome::success on success, or outcome::failure if an error occurs.
          */
         outcome::result<void> Broadcast( const std::unordered_set<CID>          &cids,
                                          const std::string                      &topic,
-                                         boost::optional<libp2p::peer::PeerInfo> peerInfo = boost::none );
+                                         boost::optional<libp2p::peer::PeerInfo> peerInfo = boost::none,
+                                         bool                                    force_broadcast = false );
+
+        /// Test seam for the forced-broadcast rate limiter: a zero interval
+        /// disables the suppression window (every forced call publishes).
+        void SetForcedBroadcastMinIntervalForTest( std::chrono::steady_clock::duration interval );
 
         /** EncodeBroadcast encodes list of CIDs to CRDT broadcast data
         * @param heads list of CIDs
@@ -746,6 +754,16 @@ namespace sgns::crdt
         /// duplicate payloads accumulate in gossip caches/queues.
         mutable std::mutex                        lastBroadcastHeadMutex_;
         std::unordered_map<std::string, uint64_t> lastBroadcastHeadHash_;
+
+        /// Joiner-pull rate limiter (the force_broadcast escape hatch above):
+        /// per-topic timestamp of the last forced publish. At most one forced
+        /// publish per window regardless of requester count; the default 60 s
+        /// window is shorter than gossip's message_cache_lifetime (2 min), so a
+        /// suppressed requester still receives the recent copy via mcache
+        /// replay, and the aggregate stays at the pre-gate heartbeat baseline
+        /// (M servers x 1 publish per window, only while clients pull).
+        std::unordered_map<std::string, std::chrono::steady_clock::time_point> lastForcedBroadcastTime_;
+        std::chrono::steady_clock::duration forcedBroadcastMinInterval_{ std::chrono::seconds( 60 ) };
 
         std::atomic<bool>       closeStarted_                  = false;
         std::atomic<bool>       dagWorkerJobListThreadRunning_ = false;
