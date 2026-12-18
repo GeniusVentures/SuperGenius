@@ -841,12 +841,22 @@ namespace sgns
                                             private_network_id_ );
                     }
                 }
-                // Processing and FullNode announcements can share a DAG head.
-                // Enroll trust history before any such head can be sealed while
-                // walking only the processing branch.
+                // Processing and FullNode announcements can share a DAG head, so
+                // the walk vocabulary for the FullNode topic must be enrolled
+                // BEFORE any listen can deliver a shared head that seals
+                // (markResolved is terminal). Staged listen (operator direction,
+                // 2026-12-17): the FullNode topic gets its OWN subscription here
+                // (chain heads no longer piggyback on processing-branch walks),
+                // and the processing channel's listen is deferred to
+                // INITIALIZING_TRANSACTIONS -- after blockchain init succeeds.
+                // Accepted caveat: processing-named links inside a shared head
+                // sealed during the deferral window are filtered by the link-name
+                // gate and permanently unrecoverable (markResolved terminal +
+                // HasBlock skip on re-announcement); pre-registration this
+                // content is unearnable anyway.
                 const std::string trust_topic = std::string( TransactionManager::GNUS_FULL_NODES_TOPIC );
                 tx_globaldb_->AddTopicName( trust_topic );
-                tx_globaldb_->AddListenTopic( ScopedProcessingChannel() );
+                tx_globaldb_->AddListenTopic( trust_topic );
                 StateTransition( NodeState::INITIALIZING_BLOCKCHAIN );
                 break;
             }
@@ -952,6 +962,22 @@ namespace sgns
                 // are full nodes), ensuring proposals/signatures for these quorum-gated values propagate.
                 const std::string quorum_topic = std::string( TransactionManager::GNUS_FULL_NODES_TOPIC );
                 tx_globaldb_->AddListenTopic( quorum_topic );
+
+                // Staged listen (operator direction, 2026-12-17): the processing
+                // channel arms only now -- blockchain init has succeeded and the
+                // pre-registration deferral window is over. The RequestHeads pull
+                // is the backfill: gossip does not replay old announcements, so
+                // peers are asked to re-broadcast their processing heads. Best-
+                // effort with the trust-bootstrap logging pattern; new activity
+                // still announces heads live regardless.
+                tx_globaldb_->AddListenTopic( ScopedProcessingChannel() );
+                if ( auto processing_heads = account_->RequestHeads( { ScopedProcessingChannel() } );
+                     processing_heads.has_error() )
+                {
+                    node_logger_->debug( "Processing channel: head request deferred reason={}; live "
+                                         "announcements still arrive",
+                                         processing_heads.error().message() );
+                }
 
                 if ( !secure_crdt_ )
                 {
