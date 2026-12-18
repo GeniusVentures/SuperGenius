@@ -7,9 +7,12 @@
 #include "storage/database_error.hpp"
 #include <google/protobuf/unknown_field_set.h>
 #include <ipfs_lite/ipld/impl/ipld_node_impl.hpp>
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <boost/format.hpp>
 
 OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, CrdtDatastore::Error, e )
@@ -39,6 +42,38 @@ namespace sgns::crdt
 {
 
     using CRDTBroadcast = pb::CRDTBroadcast;
+
+    /// @brief  Order-independent hash of a topic + head CID set (change-gate key).
+    ///         Sorting the CID strings makes the hash independent of the
+    ///         unordered_set iteration order, so the same head set always gates.
+    static uint64_t HashHeadSet( const std::string &topic, const std::unordered_set<CID> &cids )
+    {
+        std::vector<std::string> cid_strings;
+        cid_strings.reserve( cids.size() );
+        for ( const auto &cid : cids )
+        {
+            auto str = cid.toString();
+            cid_strings.push_back( str.has_value() ? str.value() : std::string( "<invalid>" ) );
+        }
+        std::sort( cid_strings.begin(), cid_strings.end() );
+        uint64_t hash = 14695981039346656037ULL; // FNV-1a 64-bit offset basis
+        auto    fold  = [&hash]( const std::string &s )
+        {
+            for ( const char c : s )
+            {
+                hash ^= static_cast<uint8_t>( c );
+                hash *= 1099511628211ULL; // FNV-1a 64-bit prime
+            }
+            hash ^= 0x1f; // element separator
+            hash *= 1099511628211ULL;
+        };
+        fold( topic );
+        for ( const auto &s : cid_strings )
+        {
+            fold( s );
+        }
+        return hash;
+    }
 
     std::shared_ptr<CrdtDatastore> CrdtDatastore::New( std::shared_ptr<RocksDB>     aDatastore,
                                                        const HierarchicalKey       &aKey,
@@ -1990,6 +2025,21 @@ namespace sgns::crdt
             logger_->error( "{}: Cids Empty, Failed to broadcast", __func__ );
             return outcome::success();
         }
+
+        // Change gate: skip re-publishing a head set identical to this topic's
+        // last SUCCESSFUL broadcast (both the rebroadcast timer and the write-event
+        // path land here). The hash is recorded only after the broadcaster accepted
+        // the payload, so a failed send retries on the next tick.
+        const uint64_t head_hash = HashHeadSet( topic, cids );
+        {
+            std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+            const auto                  it = lastBroadcastHeadHash_.find( topic );
+            if ( ( it != lastBroadcastHeadHash_.end() ) && ( it->second == head_hash ) )
+            {
+                return outcome::success();
+            }
+        }
+
         auto encodedBufferResult = EncodeBroadcast( cids );
         if ( encodedBufferResult.has_failure() )
         {
@@ -2002,6 +2052,10 @@ namespace sgns::crdt
         {
             logger_->error( "{}: Broadcaster failed to broadcast", __func__ );
             return outcome::failure( bcastResult.error() );
+        }
+        {
+            std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+            lastBroadcastHeadHash_[topic] = head_hash;
         }
         return outcome::success();
     }

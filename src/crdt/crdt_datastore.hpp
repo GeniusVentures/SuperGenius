@@ -15,6 +15,7 @@
 #include <chrono>
 #include <queue>
 #include <unordered_set>
+#include <unordered_map>
 #include <map>
 #include <condition_variable>
 #include <optional>
@@ -736,6 +737,15 @@ namespace sgns::crdt
         mutable std::mutex                      workerThreadIdsMutex_;
         std::thread::id                         handleNextThreadId_;
         std::thread::id                         rebroadcastThreadId_;
+
+        /// Change-gated head broadcasts (2026-12-17 memory eval): key is the topic,
+        /// value the FNV-1a hash of the last SUCCESSFULLY broadcast head CID set.
+        /// CrdtDatastore::Broadcast skips re-publishing an identical set: the
+        /// rebroadcast timer (60 s default) and every CRDT write event both
+        /// re-broadcast the FULL unchanged head set, and those semantically
+        /// duplicate payloads accumulate in gossip caches/queues.
+        mutable std::mutex                        lastBroadcastHeadMutex_;
+        std::unordered_map<std::string, uint64_t> lastBroadcastHeadHash_;
 
         std::atomic<bool>       closeStarted_                  = false;
         std::atomic<bool>       dagWorkerJobListThreadRunning_ = false;
