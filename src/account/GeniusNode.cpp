@@ -967,17 +967,15 @@ namespace sgns
                 // channel arms only now -- blockchain init has succeeded and the
                 // pre-registration deferral window is over. The RequestHeads pull
                 // is the backfill: gossip does not replay old announcements, so
-                // peers are asked to re-broadcast their processing heads. Best-
-                // effort with the trust-bootstrap logging pattern; new activity
-                // still announces heads live regardless.
+                // peers are asked to re-broadcast their processing heads. CR-02
+                // (2026-12-18 review): the pull RETRIES on an interval until it
+                // lands -- the change gate removed periodic re-announcement of
+                // unchanged heads, so a one-shot attempt firing before the
+                // REQUESTS mesh forms would strand the channel's pre-boot heads
+                // for the whole session. New activity still announces heads
+                // live regardless.
                 tx_globaldb_->AddListenTopic( ScopedProcessingChannel() );
-                if ( auto processing_heads = account_->RequestHeads( { ScopedProcessingChannel() } );
-                     processing_heads.has_error() )
-                {
-                    node_logger_->debug( "Processing channel: head request deferred reason={}; live "
-                                         "announcements still arrive",
-                                         processing_heads.error().message() );
-                }
+                RequestProcessingHeadBackfill();
 
                 if ( !secure_crdt_ )
                 {
@@ -1590,6 +1588,58 @@ namespace sgns
                 }
             },
             trust_bootstrap_sync_interval_ ) );
+    }
+
+    void GeniusNode::RequestProcessingHeadBackfill()
+    {
+        // CR-02 (2026-12-18 review): the deferred processing-channel listen
+        // needs this catch-up pull for every head announced before the
+        // subscription armed. AccountMessenger::RequestHeads fails while the
+        // REQUESTS topic mesh has no peers, and the responder-side change
+        // gate removed the periodic re-announcement that used to be the
+        // safety net -- so a missed one-shot would strand the channel's
+        // pre-boot state for the session. Mirror the RequestTrustBootstrapHeads
+        // rescheduling pattern: retry on processing_backfill_interval_ until
+        // the request is accepted. The responder's forced-broadcast TTL
+        // (ec513b851) bounds reply volume. Deliberately NOT cancelled by
+        // StateTransition: the node parks in WAITING_* states right after
+        // arming and the mesh typically forms there, so the retry must
+        // survive the park; re-entry of INITIALIZING_TRANSACTIONS re-fires
+        // this method and a pending handle firing later is harmless (the
+        // pull is idempotent).
+        if ( shutdown_started_.load() )
+        {
+            return;
+        }
+        auto requested = account_->RequestHeads( { ScopedProcessingChannel() } );
+        if ( requested.has_error() )
+        {
+            node_logger_->debug( "Processing channel: head backfill deferred reason={}; retry in {}s",
+                                 requested.error().message(),
+                                 processing_backfill_interval_.count() );
+            processing_backfill_handle_.emplace( scheduler_->scheduleWithHandle(
+                [weak_self = weak_from_this()]
+                {
+                    if ( auto self = weak_self.lock() )
+                    {
+                        // The scheduler runs on PubSub's context; keep the
+                        // signed request on the node's worker context.
+                        boost::asio::post( *self->io_,
+                                           [weak_self]
+                                           {
+                                               if ( auto node = weak_self.lock() )
+                                               {
+                                                   node->RequestProcessingHeadBackfill();
+                                               }
+                                           } );
+                    }
+                },
+                processing_backfill_interval_ ) );
+        }
+        else
+        {
+            node_logger_->debug( "Processing channel: head backfill requested" );
+        }
     }
 
     void GeniusNode::RequestBootstrapWalk()
@@ -2780,6 +2830,11 @@ namespace sgns
             {
                 trust_bootstrap_sync_handle_->cancel();
                 trust_bootstrap_sync_handle_.reset();
+            }
+            if ( processing_backfill_handle_ )
+            {
+                processing_backfill_handle_->cancel();
+                processing_backfill_handle_.reset();
             }
         }
 
