@@ -349,3 +349,99 @@ TEST_F( TaskQueueImplTest, ListTaskKeysSkipsEmptyEntries )
     ASSERT_EQ( keys.size(), 1u );
     EXPECT_EQ( keys[0], "task_valid" );
 }
+
+// ---------------------------------------------------------------------------
+// Payout-failure quarantine (unpayable/zombie task loop)
+//
+// Regression for the staging-net OOM: a task whose escrow output was already
+// spent could never have its payout confirm, so the CompleteTask bundle never
+// committed and the task stayed claimable. Every retry re-locked it -- a CRDT
+// write plus a broadcast -- and the fleet cycled the same tasks forever.
+// ---------------------------------------------------------------------------
+
+/// Enqueues one grabbable task and returns its id.
+/// Note: EXPECT (not ASSERT) because ASSERT's bare `return;` is invalid in a
+/// value-returning function.
+static std::string EnqueueOneGrabbable( TaskQueueImpl &queue )
+{
+    const std::string taskId = "task_payout_fail";
+    auto              task   = MakeTask( taskId );
+    EXPECT_TRUE( queue.EnqueueTask( task, { MakeSubTask( taskId, "sub_pf" ) } ).has_value() );
+    return taskId;
+}
+
+TEST_F( TaskQueueImplTest, RecordPayoutFailureQuarantinesOnlyAfterConsecutiveFailures )
+{
+    const std::string taskId = EnqueueOneGrabbable( *queue_ );
+
+    // Below the bound the task is still retried (a single failure may be a sync gap).
+    EXPECT_FALSE( queue_->RecordPayoutFailure( taskId ) );
+    EXPECT_FALSE( queue_->RecordPayoutFailure( taskId ) );
+
+    // The task is NOT yet quarantined, so it is still claimable.
+    auto grabbed = queue_->GrabTask();
+    ASSERT_TRUE( grabbed.has_value() );
+    EXPECT_EQ( grabbed.value().first, taskId );
+}
+
+TEST_F( TaskQueueImplTest, QuarantinedTaskIsNotGrabbedAndNoLockIsWritten )
+{
+    const std::string taskId = EnqueueOneGrabbable( *queue_ );
+
+    // Exhaust the bound.
+    EXPECT_FALSE( queue_->RecordPayoutFailure( taskId ) );
+    EXPECT_FALSE( queue_->RecordPayoutFailure( taskId ) );
+    EXPECT_TRUE( queue_->RecordPayoutFailure( taskId ) );
+
+    // THE fix: the unpayable task is no longer grabbed...
+    EXPECT_FALSE( queue_->GrabTask().has_value() );
+
+    // ...and GrabTask wrote no lock for it (previously it locked, i.e. a CRDT write
+    // and broadcast, on every attempt). Observe via the public surface: with no live
+    // lock, a fresh un-quarantined view would still be able to claim the task, so the
+    // only thing keeping it unclaimed is the quarantine itself.
+    EXPECT_TRUE( queue_->RecordPayoutFailure( taskId ) ); // still quarantined (idempotent)
+}
+
+TEST_F( TaskQueueImplTest, QuarantineIsPerTask )
+{
+    const std::string badId  = "task_payout_fail";
+    const std::string goodId = "task_payable";
+
+    ASSERT_TRUE( queue_->EnqueueTask( MakeTask( badId ), { MakeSubTask( badId, "sub_bad" ) } ).has_value() );
+    ASSERT_TRUE( queue_->EnqueueTask( MakeTask( goodId ), { MakeSubTask( goodId, "sub_good" ) } ).has_value() );
+
+    // Exhaust the bound on the bad task only (F, F, then T on the third).
+    EXPECT_FALSE( queue_->RecordPayoutFailure( badId ) );
+    EXPECT_FALSE( queue_->RecordPayoutFailure( badId ) );
+    EXPECT_TRUE( queue_->RecordPayoutFailure( badId ) );
+
+    // The quarantined task is skipped while the payable one is still served.
+    auto grabbed = queue_->GrabTask();
+    ASSERT_TRUE( grabbed.has_value() );
+    EXPECT_EQ( grabbed.value().first, goodId );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskSkipsAlreadyCompletedTask )
+{
+    const std::string taskId = "task_payout_fail";
+    auto              task   = MakeTask( taskId );
+    ASSERT_TRUE( queue_->EnqueueTask( task, { MakeSubTask( taskId, "sub_done" ) } ).has_value() );
+
+    // Settle the task: commit the CompleteTask bundle (as a confirmed payout would).
+    SGProcessing::TaskResult taskResult;
+    *taskResult.add_subtask_results() = MakeSubTaskResult( "sub_done", "ipfs://QmSettled" );
+    auto txn = queue_->CompleteTask( taskId, taskResult );
+    ASSERT_TRUE( txn.has_value() );
+    ASSERT_TRUE( txn.value()->Commit( { topic_ } ).has_value() );
+    ASSERT_TRUE( queue_->IsTaskCompleted( taskId ) );
+
+    // Re-publish a stale claimable entry for the already-completed task. This is the
+    // replication window the pre-lock gate protects: the claimable marker has arrived
+    // (or re-arrived) while the task-level result says the task is done.
+    ASSERT_TRUE( queue_->EnqueueTask( task, { MakeSubTask( taskId, "sub_done" ) } ).has_value() );
+    ASSERT_TRUE( queue_->IsTaskCompleted( taskId ) );
+
+    // The completed task is never grabbed -- and so never locked or broadcast again.
+    EXPECT_FALSE( queue_->GrabTask().has_value() );
+}

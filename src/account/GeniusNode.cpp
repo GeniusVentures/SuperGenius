@@ -4248,7 +4248,8 @@ namespace sgns
             taskresult,
             std::move( complete_task_result.value() ),
             TIMEOUT_ESCROW_PAY,
-            [logger = node_logger_, account_tag, task_id]( TransactionManager::TransactionCompletion completion )
+            [ logger = node_logger_, account_tag, task_id, task_queue = task_queue_ ](
+                TransactionManager::TransactionCompletion completion )
             {
                 if ( completion.error == boost::asio::error::operation_aborted )
                 {
@@ -4259,6 +4260,8 @@ namespace sgns
                 }
                 if ( completion.error )
                 {
+                    // Timeout / transport error: the payout may still confirm, so this is NOT
+                    // counted against the task.
                     logger->error( "[{}]ProcessingDone: Escrow payout failed for task {} after {} ms: {}",
                                    account_tag,
                                    task_id,
@@ -4273,6 +4276,13 @@ namespace sgns
                                    completion.transaction_id,
                                    static_cast<int>( completion.status ),
                                    task_id );
+                    // The payout did not confirm, so the CompleteTask bundle (result +
+                    // claimable removal) was never committed and the task stays claimable.
+                    // A task that can never be paid (escrow output already spent) would be
+                    // re-locked -- a CRDT write + broadcast -- and re-grabbed forever; the
+                    // queue bounds how many times this node will retry it. The queue is
+                    // captured by value: this callback may outlive the node.
+                    task_queue->RecordPayoutFailure( task_id );
                     return;
                 }
 

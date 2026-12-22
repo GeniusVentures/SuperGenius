@@ -8,6 +8,8 @@
 #define TASK_QUEUE_IMPL_HPP
 
 #include <unordered_set>
+#include <unordered_map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <memory>
@@ -60,8 +62,17 @@ namespace sgns::processing
         std::vector<std::string> ListTaskKeys() override;
         outcome::result<SGProcessing::TaskResult> GetTaskResult( const std::string &taskId ) override;
 
+        bool RecordPayoutFailure( const std::string &taskId ) override;
+
     private:
         static constexpr auto LOCK_TIMEOUT = std::chrono::seconds( 10 );
+
+        /// Consecutive non-confirmed escrow payouts after which a task is quarantined
+        /// for this node's lifetime. Bounded on purpose: a single failure may be a sync
+        /// gap (escrow not yet propagated), but a task that can NEVER be paid -- e.g. its
+        /// escrow output was already spent -- fails every time, and before this bound it
+        /// was re-locked (a CRDT write + broadcast) and re-grabbed forever.
+        static constexpr size_t MAX_PAYOUT_FAILURES = 3;
         /**
          * @brief       Constructs a task queue implementation with the given database and processing topic.
          * @param[in]   db The database instance to use for storing tasks and subtasks
@@ -104,6 +115,13 @@ namespace sgns::processing
         std::string network_scope_;
         /// Jobs (tasks) that are incompatible with ProcessingManager
         std::unordered_set<std::string> incompatible_jobs_;
+        /// Per-task count of consecutive non-confirmed escrow payouts (node-local, never
+        /// written to the CRDT). Guarded by payout_failure_mutex_.
+        std::unordered_map<std::string, size_t> payout_failure_counts_;
+        /// Tasks quarantined after MAX_PAYOUT_FAILURES consecutive payout failures: skipped
+        /// by GrabTask for this node's lifetime so an unpayable task cannot cycle forever.
+        std::unordered_set<std::string> quarantined_tasks_;
+        mutable std::mutex payout_failure_mutex_;
     };
 }
 #endif // TASK_QUEUE_IMPL_HPP

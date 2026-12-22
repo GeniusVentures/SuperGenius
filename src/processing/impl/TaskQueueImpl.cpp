@@ -152,6 +152,26 @@ namespace sgns::processing
                 TaskQueueImplLogger()->debug( "Skipping incompatible task with ID: {}", taskId );
                 continue;
             }
+            // Pre-lock gate. Both checks are node-local / read-only and run BEFORE any
+            // lock write, so a task that must not be worked is never locked -- a lock is a
+            // CRDT write plus a broadcast, which is exactly the churn that let settled
+            // and unpayable tasks cycle the fleet. A completed task whose claimable entry
+            // is still replicating, or one quarantined by RecordPayoutFailure, is skipped.
+            {
+                std::lock_guard<std::mutex> lock( payout_failure_mutex_ );
+                if ( quarantined_tasks_.find( taskId ) != quarantined_tasks_.end() )
+                {
+                    TaskQueueImplLogger()->debug( "Skipping quarantined task with ID: {} (payout failed {} times)",
+                                                  taskId,
+                                                  MAX_PAYOUT_FAILURES );
+                    continue;
+                }
+            }
+            if ( IsTaskCompleted( taskId ) )
+            {
+                TaskQueueImplLogger()->debug( "Skipping already-completed task with ID: {}", taskId );
+                continue;
+            }
             const auto taskKey = TaskKeys::TaskKey( network_scope_, taskId );
             if ( IsTaskLocked( taskKey ) )
             {
@@ -187,6 +207,29 @@ namespace sgns::processing
 
         TaskQueueImplLogger()->debug( "No claimable task could be grabbed" );
         return outcome::failure( boost::system::error_code{} );
+    }
+
+    bool TaskQueueImpl::RecordPayoutFailure( const std::string &taskId )
+    {
+        std::lock_guard<std::mutex> lock( payout_failure_mutex_ );
+        if ( quarantined_tasks_.find( taskId ) != quarantined_tasks_.end() )
+        {
+            return true;
+        }
+        const size_t failures = ++payout_failure_counts_[taskId];
+        if ( failures < MAX_PAYOUT_FAILURES )
+        {
+            TaskQueueImplLogger()->warn( "Escrow payout for task {} failed {}/{} times", taskId, failures, MAX_PAYOUT_FAILURES );
+            return false;
+        }
+        quarantined_tasks_.insert( taskId );
+        payout_failure_counts_.erase( taskId );
+        TaskQueueImplLogger()->error(
+            "Quarantining task {}: escrow payout failed {} consecutive times (escrow likely already spent). "
+            "It will not be grabbed again by this node this run.",
+            taskId,
+            failures );
+        return true;
     }
 
     outcome::result<std::shared_ptr<crdt::AtomicTransaction>> TaskQueueImpl::CompleteTask(

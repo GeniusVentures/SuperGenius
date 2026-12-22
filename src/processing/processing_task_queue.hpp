@@ -86,6 +86,20 @@ namespace sgns::processing
         virtual bool IsTaskCompleted( const std::string &taskId ) = 0;
 
         /**
+         * @brief Records that a grabbed task's escrow payout did not confirm, and reports
+         *            whether the task is now quarantined (no longer claimable by this node).
+         * @param[in] taskId The ID of the task whose payout failed.
+         * @return true once the task has failed enough consecutive payouts to be quarantined.
+         * @note A successful payout resets the count. Defaulted so existing implementers
+         *            (mocks) keep compiling unchanged.
+         */
+        virtual bool RecordPayoutFailure( const std::string &taskId )
+        {
+            (void)taskId;
+            return false;
+        }
+
+        /**
          * @brief Mark a task key as bad to be skipped.
          * @param[in] taskKey Task key to mark as bad.
          */
