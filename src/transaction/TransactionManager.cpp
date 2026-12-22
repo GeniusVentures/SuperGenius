@@ -2948,6 +2948,25 @@ namespace sgns
             return outcome::success();
         }
 
+        if ( existing_reg->GetDetachFlag() )
+        {
+            m_logger->info( "ParseRevokeTransaction: reg/{} is already detached — skipping revoke tx={}",
+                            revoke_tx->GetChildAddress(),
+                            revoke_tx->GetHash() );
+            return outcome::success();
+        }
+
+        if ( revoke_tx->GetRegistrationSequence() != existing_reg->GetSequence() )
+        {
+            m_logger->warn( "ParseRevokeTransaction: sequence mismatch for child {}: revoke={}, stored={} — "
+                            "skipping stale revoke tx={}",
+                            revoke_tx->GetChildAddress(),
+                            revoke_tx->GetRegistrationSequence(),
+                            existing_reg->GetSequence(),
+                            revoke_tx->GetHash() );
+            return outcome::success();
+        }
+
         SGTransaction::DAGStruct updated_dag;
         updated_dag.set_type( "registration" );
         updated_dag.set_source_addr( revoke_tx->GetChildAddress() );
