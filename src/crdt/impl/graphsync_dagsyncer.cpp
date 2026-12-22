@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 
 namespace
@@ -25,6 +26,77 @@ namespace
     // peer (120s x N). Expiring here fails the fetch; the datastore's failed-root
     // retry ladder reschedules it with backoff while the worker keeps serving.
     constexpr auto kTotalFetchTimeout = std::chrono::seconds( 20 );
+
+    /// Decayed reliability score over ONE consistent stats entry and a
+    /// FIXED now (the CR-04 single-snapshot core, shared by
+    /// GraphsyncDAGSyncer::ReliabilityScore and the getNode route sort so
+    /// the score semantics stay single-sourced): neutral-mid 0.5 for no
+    /// entry or all-zero counters, 0.0 failures-only, 1.0 serves-only,
+    /// else S'/(S'+F') over lazily decayed counters. The horizon and decay
+    /// floor arrive as parameters because the class constants are private
+    /// (a file-local helper is not a friend); every caller passes the same
+    /// class constants it reads, so the values stay single-sourced.
+    double decayedReliabilityScore(
+        const boost::optional<sgns::crdt::GraphsyncDAGSyncer::PeerReliabilityStats> &entry,
+        std::chrono::steady_clock::time_point                                        now,
+        std::chrono::duration<double>                                                horizon,
+        double                                                                       decay_floor )
+    {
+        if ( !entry )
+        {
+            // Neutral-mid: a peer with no history is unknown, not bad.
+            return 0.5;
+        }
+
+        // Lazy per-class decay (D-06): a counter's effective weight is its
+        // raw value times decay_floor^(elapsed/horizon) - fresh evidence
+        // weighs fully, horizon-old evidence ~1%. The serve and failure
+        // classes age on SEPARATE recency fields, so a serve never
+        // competes with a failure for one timestamp.
+        const auto decayedWeight = [&now, &horizon, decay_floor](
+            uint64_t                                         raw_count,
+            const std::chrono::steady_clock::time_point     &last_event )
+        {
+            if ( raw_count == 0 )
+            {
+                return 0.0;
+            }
+            const std::chrono::duration<double> elapsed = now - last_event;
+            // Steady clocks are monotonic; the clamp keeps a misfed clock
+            // from AMPLIFYING history through a negative exponent.
+            const double ratio = std::max( 0.0, elapsed.count() / horizon.count() );
+            return static_cast<double>( raw_count ) * std::pow( decay_floor, ratio );
+        };
+
+        const double decayed_serves   = decayedWeight( entry->blocks_served, entry->last_serve );
+        const double decayed_failures = decayedWeight( entry->dial_failures, entry->last_dial_failure );
+
+        const double total = decayed_serves + decayed_failures;
+        if ( total <= 0.0 )
+        {
+            // All-zero counters: neutral-mid, same as no history.
+            return 0.5;
+        }
+        return decayed_serves / total;
+    }
+
+    /// Snapshot-map form of the score: one lookup in an ALREADY-COPIED
+    /// PeerStatsSnapshot, then the shared core - the getNode sort's
+    /// per-candidate computation (no locks, no clock reads inside; the
+    /// CR-04 one-consistent-snapshot ordering).
+    double decayedScoreFromSnapshot( const sgns::crdt::GraphsyncDAGSyncer::PeerStatsSnapshot &snapshot,
+                                     sgns::crdt::GraphsyncDAGSyncer::PeerKey                  peer,
+                                     std::chrono::steady_clock::time_point                    now,
+                                     std::chrono::duration<double>                           horizon,
+                                     double                                                   decay_floor )
+    {
+        boost::optional<sgns::crdt::GraphsyncDAGSyncer::PeerReliabilityStats> entry;
+        if ( auto it = snapshot.find( peer ); it != snapshot.end() )
+        {
+            entry = it->second;
+        }
+        return decayedReliabilityScore( entry, now, horizon, decay_floor );
+    }
 }
 
 OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, GraphsyncDAGSyncer::Error, e )
@@ -45,6 +117,10 @@ OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, GraphsyncDAGSyncer::Error, e )
             return "The graphsync member is null";
         case sgns::crdt::GraphsyncDAGSyncer::Error::HOST_IS_NULL:
             return "The host member is null";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::IN_FLIGHT_BLOCKED:
+            return "A request for this CID is already in flight (the peer was not tried)";
+        case sgns::crdt::GraphsyncDAGSyncer::Error::ALL_ROUTES_EXHAUSTED:
+            return "All routes to the CID were exhausted (every candidate was skipped or failed)";
     }
     return "Unknown error";
 }
@@ -57,12 +133,14 @@ namespace sgns::crdt
 
     GraphsyncDAGSyncer::GraphsyncDAGSyncer( std::shared_ptr<IpfsDatastore> block_datastore,
                                             std::shared_ptr<Graphsync>     graphsync,
-                                            std::shared_ptr<libp2p::Host>  host ) :
+                                            std::shared_ptr<libp2p::Host>  host,
+                                            SteadyClockFn                  steadyNow ) :
         block_datastore_( block_datastore ),
         dagService_(
             std::make_shared<ipfs_lite::ipfs::merkledag::MerkleDagServiceImpl>( std::move( block_datastore ) ) ),
         graphsync_( std::move( graphsync ) ),
-        host_( std::move( host ) )
+        host_( std::move( host ) ),
+        steady_now_( steadyNow ? steadyNow : [] { return std::chrono::steady_clock::now(); } )
     {
         logger_->debug( "GraphSyncer created {} ", reinterpret_cast<size_t>( this ) );
     }
@@ -122,7 +200,8 @@ namespace sgns::crdt
     outcome::result<ipfs_lite::ipfs::graphsync::Subscription> GraphsyncDAGSyncer::RequestNode(
         const PeerId                              &peer,
         boost::optional<std::vector<Multiaddress>> address,
-        const CID                                 &root_cid ) const
+        const CID                                 &root_cid,
+        uint64_t                                   attribution_generation ) const
     {
         if ( !started_ )
         {
@@ -148,13 +227,41 @@ namespace sgns::crdt
             root_cid,
             {},
             extensions,
-            [weakptr = weak_from_this(), root_cid]( const ResponseStatusCode      code,
-                                                    const std::vector<Extension> &extensions )
+            [weakptr = weak_from_this(), root_cid, attribution_generation](
+                const ResponseStatusCode      code,
+                const std::vector<Extension> &extensions )
             {
                 if ( auto self = weakptr.lock() )
                 {
                     self->SetRequestStatus( root_cid, code );
                     self->RequestProgressCallback( code, extensions );
+                    // Request-scoped attribution teardown (VEND-02): a
+                    // terminal status tears down the entry only when its
+                    // generation matches this attempt's arm. Budget-expiry
+                    // and fail-fast abort paths never reach here, so an
+                    // abandoned (zombie) request keeps its entry and a late
+                    // delivery still credits the arming peer (SC#1).
+                    // Real-wire-order exception (found by the 01-04 fleet,
+                    // 2026-12-14): the vendored CLIENT processes a graphsync
+                    // message's responses BEFORE its data and defers block
+                    // delivery (peer_context.cpp onReaderEvent), so a
+                    // SUCCESS terminal (RS_FULL_CONTENT) notify arrives
+                    // BEFORE the block it announces. Tearing down on it
+                    // would orphan the arriving block's credit - the
+                    // fleet's blocks_served==0 failure mode. Success
+                    // terminals keep the entry armed: the block lands
+                    // moments later through BlockReceivedCallback (credit +
+                    // child routes, ATTR-01/ATTR-03), which tears the entry
+                    // down post-credit, and the getNode loop's COMPLETED
+                    // branch tears down any survivor after its own
+                    // loop-side credit attempt. FAILURE terminals keep the
+                    // immediate teardown - no block is coming for a dead
+                    // request, and a late unrelated delivery must not
+                    // credit the failed peer.
+                    if ( isTerminal( code ) && code != ResponseStatusCode::RS_FULL_CONTENT )
+                    {
+                        self->TeardownAttributionIfGeneration( root_cid, attribution_generation );
+                    }
                 }
             } );
 
@@ -178,11 +285,18 @@ namespace sgns::crdt
             routes.push_back( peerKey );
         }
 
-        logger_->debug( "Added route for CID {} to peer {} (key {}, route_count={})",
-                        cid.toString().value(),
-                        peer.toBase58(),
-                        peerKey,
-                        routes.size() );
+        // 03-early-analysis (2026-12-16): announcement redelivery re-invokes
+        // AddRoute for already-routed CIDs at ~9 passes/s; the unconditional
+        // debug line produced 99.7% of a 6.6 MB/s log firehose. Demoted to
+        // trace behind a level guard so no-op re-adds cost nothing at debug.
+        if ( logger_->level() <= spdlog::level::trace )
+        {
+            logger_->trace( "Added route for CID {} to peer {} (key {}, route_count={})",
+                            cid.toString().value(),
+                            peer.toBase58(),
+                            peerKey,
+                            routes.size() );
+        }
     }
 
     void GraphsyncDAGSyncer::InheritRoutes( const CID &parent, const CID &child )
@@ -244,7 +358,61 @@ namespace sgns::crdt
             return node;
         }
 
-        BOOST_OUTCOME_TRY( auto route_keys, GetRouteKeys( cid ) );
+        // OBS-02: distinguish the two no-usable-candidate terminals at the
+        // job level. GetRouteKeys fails ONLY when no route entry existed at
+        // all (routing_.find miss or an empty list) - keep ROUTE_NOT_FOUND
+        // for that case and count it, so "nobody ever advertised this CID"
+        // stays distinct from "providers existed but every one was skipped
+        // or failed" (the ALL_ROUTES_EXHAUSTED terminal below).
+        auto route_keys_result = GetRouteKeys( cid );
+        if ( route_keys_result.has_error() )
+        {
+            RecordNoRoute();
+            logger_->error( "Fetch for CID {} failed: no route entry existed (nobody advertised it)",
+                            cid.toString().value() );
+            return outcome::failure( Error::ROUTE_NOT_FOUND );
+        }
+        auto route_keys = std::move( route_keys_result.value() );
+
+        // Advisory reliability ordering of the LOCAL copy only; routing_
+        // itself keeps arrival order. CR-04: the ordering is computed from
+        // ONE consistent snapshot - a single GetPeerStatsSnapshot() copy
+        // plus a single steady_now_() read - with each candidate's score
+        // built from that snapshot through the file-local helper, and
+        // stable_sort running on the retained (PeerKey, score) pairs with
+        // a pure value comparator (captures nothing, reads no clock,
+        // re-consults no map; the pre-CR-04 comparator re-read the
+        // mutable stats table and the injected clock per comparison,
+        // violating stable_sort's strict-weak-ordering precondition
+        // whenever the io thread's RecordPeerServed landed mid-sort).
+        // stable_sort: equal scores keep arrival order (the deterministic
+        // tie-break); a peer with no history scores neutral-mid. The skip
+        // gates below run AFTER the sort, on the sorted order, and are
+        // unchanged - ordering changes which peer the budget reaches
+        // first, never whether any peer is reachable (REL-02,
+        // advisory-only).
+        {
+            const auto stats_snapshot = GetPeerStatsSnapshot();
+            const auto score_now      = steady_now_();
+            std::vector<std::pair<PeerKey, double>> scored_routes;
+            scored_routes.reserve( route_keys.size() );
+            for ( const auto peer_key : route_keys )
+            {
+                scored_routes.emplace_back(
+                    peer_key,
+                    decayedScoreFromSnapshot( stats_snapshot, peer_key, score_now, kStatsIdleHorizon, kStatsDecayFloor ) );
+            }
+            std::stable_sort( scored_routes.begin(),
+                              scored_routes.end(),
+                              []( const std::pair<PeerKey, double> &a, const std::pair<PeerKey, double> &b )
+                              { return a.second > b.second; } );
+            route_keys.clear();
+            route_keys.reserve( scored_routes.size() );
+            for ( const auto &scored_route : scored_routes )
+            {
+                route_keys.push_back( scored_route.first );
+            }
+        }
 
         const auto fetch_deadline = std::chrono::steady_clock::now() + kTotalFetchTimeout;
 
@@ -252,6 +420,7 @@ namespace sgns::crdt
         {
             if ( std::chrono::steady_clock::now() >= fetch_deadline )
             {
+                RecordBudgetExhausted();
                 logger_->error( "Fetch for CID {} abandoned: total budget of {}s exhausted across route peers",
                                 cid.toString().value(),
                                 std::chrono::duration_cast<std::chrono::seconds>( kTotalFetchTimeout ).count() );
@@ -264,20 +433,52 @@ namespace sgns::crdt
 
             if ( IsOnBlackList( peerID ) )
             {
+                RecordSkippedBlacklist();
                 logger_->debug( "Skipping blacklisted peer {} for CID {}", peerID.toBase58(), cid.toString().value() );
                 continue;
             }
 
             if ( HasRecentCIDFailure( peerID, cid ) )
             {
+                RecordSkippedCidSuppression();
                 logger_->debug( "Skipping peer {} for CID {} due to recent CID-specific failure",
                                 peerID.toBase58(),
                                 cid.toString().value() );
                 continue;
             }
 
+            // D-01/D-02 pre-check: the vendored one-in-flight-per-CID guard
+            // rejects makeRequest when a request for this CID is already
+            // IN_PROGRESS (graphsync_impl.cpp:117-126). Such a rejection means
+            // the peer was NOT tried - no dial bookkeeping, no blame, no
+            // CID-failure record - so the attempt fails fast with the
+            // in-flight-blocked counter (D-03) and the retry ladder owns the
+            // re-attempt.
+            if ( graphsync_ != nullptr )
+            {
+                auto in_flight_state = graphsync_->getRequestState( cid );
+                if ( in_flight_state.has_value()
+                     && in_flight_state.value() == Graphsync::RequestState::IN_PROGRESS )
+                {
+                    logger_->debug( "Fetch for CID {} blocked by an in-flight request - failing fast without peer blame",
+                                    cid.toString().value() );
+                    RecordInFlightBlocked();
+                    return outcome::failure( Error::IN_FLIGHT_BLOCKED );
+                }
+            }
+
             ClearRequestStatus( cid );
-            auto subscription = RequestNode( peerID, address, cid );
+            // Arm the per-CID serving-peer attribution (VEND-01): any block
+            // delivered for this CID while the request is live credits this
+            // peer. Overwrites any stale (zombie) entry with a fresh
+            // generation so a stale terminal signal cannot tear it down.
+            // TOCTOU residue (documented): if the tracked entry flips terminal
+            // between this pre-check and makeRequest, the request is accepted
+            // but its first block is treated as unsolicited (stored,
+            // uncredited) - self-correcting on the next fetch.
+            const auto attribution_generation = ArmAttribution( cid, peer_key );
+            RecordPeerDialAttempt( peer_key );
+            auto subscription = RequestNode( peerID, address, cid, attribution_generation );
             if ( subscription.has_error() )
             {
                 // The request failed synchronously (e.g. the dial was refused
@@ -311,6 +512,25 @@ namespace sgns::crdt
                 auto state_result = graphsync_->getRequestState( cid );
                 if ( !state_result )
                 {
+                    // D-01 (Pitfall 1): a request the vendored layer REJECTED
+                    // (one-in-flight guard, canSendRequest) was never dialed.
+                    // The rejection arrives as an async RS_REJECTED_LOCALLY
+                    // notify that leaves NO tracked entry - exactly this
+                    // state-miss - so consult the request status BEFORE any
+                    // blame call: fail fast with the in-flight-blocked
+                    // counter (D-02/D-03), no BlackListPeer, no
+                    // RecordCIDFailure.
+                    if ( auto status = GetRequestStatus( cid );
+                         status && *status == ResponseStatusCode::RS_REJECTED_LOCALLY )
+                    {
+                        logger_->debug(
+                            "Request for CID {} was rejected locally without a dial - failing fast without peer "
+                            "blame",
+                            cid.toString().value() );
+                        RecordInFlightBlocked();
+                        ClearRequestStatus( cid );
+                        return outcome::failure( Error::IN_FLIGHT_BLOCKED );
+                    }
                     // Request not found - This could indicate a failure, but it's also possible it just got cleaned up,
                     // so check cache or storage to see if we have the block.
                     if ( auto result = GrabCIDBlock( cid ) )
@@ -349,10 +569,33 @@ namespace sgns::crdt
                 {
                     case Graphsync::RequestState::COMPLETED:
                     {
+                        // Loop-side served credit (VEND-01/OBS-01): when the
+                        // attribution entry is still armed at the COMPLETED
+                        // observation AND the block is actually in hand, the
+                        // io-thread callback has not credited the arming peer
+                        // (its notify never reached the progress callback - the
+                        // 01-02 seed shape, or the io credit path was skipped by
+                        // its blacklist gate) - credit it here so a served
+                        // block is never under-counted. The block-in-hand gate
+                        // is load-bearing since the 01-04 real-wire-order fix:
+                        // a success-terminal notify (RS_FULL_CONTENT) no longer
+                        // tears the entry down (the vendored client delivers
+                        // the status BEFORE the block), so "still armed" alone
+                        // no longer proves "callback never credited" - a
+                        // terminal-without-block completion must stay
+                        // uncredited. Exactly-once: the io callback tears the
+                        // entry down post-credit, so when it already credited,
+                        // this lookup misses and no double count happens.
+                        auto armed = LookupAttribution( cid );
+                        TeardownAttributionIfGeneration( cid, attribution_generation );
                         // Request completed but we don't have the block?
                         // Try one more cache grab
                         if ( auto result = GrabCIDBlock( cid ) )
                         {
+                            if ( armed )
+                            {
+                                RecordPeerServed( armed->peer );
+                            }
                             logger_->debug( "Return node for CID {} instance={}",
                                             cid.toString().value(),
                                             reinterpret_cast<size_t>( this ) );
@@ -364,6 +607,10 @@ namespace sgns::crdt
                         }
                         if ( auto result = GetNodeWithoutRequest( cid ) )
                         {
+                            if ( armed )
+                            {
+                                RecordPeerServed( armed->peer );
+                            }
                             logger_->debug( "Return node for CID {} instance={}",
                                             cid.toString().value(),
                                             reinterpret_cast<size_t>( this ) );
@@ -384,6 +631,12 @@ namespace sgns::crdt
                     }
                     case Graphsync::RequestState::FAILED:
                     {
+                        // Terminal observation (VEND-02): generation-guarded
+                        // teardown only - the budget-expiry and
+                        // in-progress-timeout branches above deliberately keep
+                        // the entry armed so a late zombie delivery still
+                        // credits the arming peer (SC#1).
+                        TeardownAttributionIfGeneration( cid, attribution_generation );
                         auto status = GetRequestStatus( cid );
                         if ( status && IsConnectionFailureStatus( *status ) )
                         {
@@ -407,6 +660,25 @@ namespace sgns::crdt
                     }
                     case Graphsync::RequestState::IN_PROGRESS:
                     {
+                        // D-01 mid-wait rejection observation (Pitfall 1): a
+                        // rejection notify can arrive while the vendored
+                        // layer still tracks the request IN_PROGRESS (e.g.
+                        // stop()-driven cancellation cancels at the network
+                        // layer without removing the tracked entry). Exit at
+                        // once without peer blame, counted by the
+                        // in-flight-blocked counter - never spin to the
+                        // budget on a request the vendored layer already
+                        // refused.
+                        if ( auto status = GetRequestStatus( cid );
+                             status && *status == ResponseStatusCode::RS_REJECTED_LOCALLY )
+                        {
+                            logger_->debug(
+                                "Request for CID {} rejected mid-wait - failing fast without peer blame",
+                                cid.toString().value() );
+                            RecordInFlightBlocked();
+                            ClearRequestStatus( cid );
+                            return outcome::failure( Error::IN_FLIGHT_BLOCKED );
+                        }
                         // Still in progress, keep waiting
                         ++in_progress_checks;
                         const auto now = std::chrono::steady_clock::now();
@@ -474,8 +746,15 @@ namespace sgns::crdt
             }
         }
 
-        logger_->error( "No usable route candidates left for CID {}", cid.toString().value() );
-        return outcome::failure( Error::ROUTE_NOT_FOUND );
+        // OBS-02: route entries existed (GetRouteKeys succeeded above) but
+        // the loop consumed every candidate without a delivery - all were
+        // skipped (blacklist / CID suppression) or failed. That is the
+        // all-peers-dead terminal, DISTINCT from the no-entry ROUTE_NOT
+        // _FOUND above, so job-level failure accounting can tell a
+        // never-advertised root from a root whose providers all proved dead.
+        logger_->error( "All route candidates exhausted for CID {} (every candidate was skipped or failed)",
+                        cid.toString().value() );
+        return outcome::failure( Error::ALL_ROUTES_EXHAUSTED );
     }
 
     outcome::result<void> GraphsyncDAGSyncer::removeNode( const CID &cid )
@@ -698,28 +977,68 @@ namespace sgns::crdt
                         node.value()->getCID().toString().value(),
                         sslinks.str() );
 
-        if ( auto maybe_route_info = GetRoute( cid ) )
+        // ATTR-01: credit the peer whose accepted request armed this CID -
+        // never a route-list first-entry guess. A miss (no attribution
+        // context) or an unresolvable arming peer degrades to the
+        // unsolicited rule (VEND-02): the block is already stored above, and
+        // no credit, no route mutation, and no stats event may occur - a
+        // malicious peer cannot farm connection credit with unsolicited
+        // blocks (T-01-01).
+        if ( auto armed = LookupAttribution( cid ) )
         {
-            auto &[peerID, address] = maybe_route_info.value();
-            logger_->debug( "Seeing if peer {} has links to AddRoute", peerID.toBase58() );
-            if ( IsOnBlackList( peerID ) )
+            auto peerEntryResult = GetPeerById( armed->peer );
+            if ( peerEntryResult.has_value() )
             {
-                //I don't think it should ever land here
-                logger_->debug( "Peer {} was blacklisted", peerID.toBase58() );
-            }
-            else
-            {
+                auto &[peerID, address] = peerEntryResult.value();
+                logger_->debug( "Seeing if peer {} has links to AddRoute", peerID.toBase58() );
+
+                // Single admission gate (CR-01, 01-VERIFICATION gap 1): the
+                // blacklist admission gate applies ONCE, at peer-selection
+                // time in getNode - this armed entry exists only because
+                // that gate passed, and the vendored one-in-flight-per-CID
+                // guard makes the delivered block the answer to that
+                // admitted request. A delivery arriving inside a re-armed
+                // backoff window (the standard recovery path: the admission
+                // check's expiry renewal re-arms the window it just
+                // released) or a late zombie delivery after the worker
+                // exited still completes the FULL success transition below
+                // - the blacklist's role is dial admission, never post-hoc
+                // credit denial. The old second IsOnBlackList check here
+                // (whose debug-only branch carried the false "I don't
+                // think it should ever land here" assumption) dropped the
+                // credit, the child routes, and the post-credit teardown on
+                // exactly those deliveries.
                 RecordSuccessfulConnection( peerID );
 
                 // Clear any CID failure record for this peer and CID since they successfully provided it
                 ClearCIDFailure( peerID, cid );
 
+                // REL-01/OBS-01: the verification counter ships with the
+                // credit so serve events are observable from day one.
+                RecordPeerServed( armed->peer );
+
+                // ATTR-03: child routes to the ACTUAL serving peer (the
+                // registry-resolved entry), so subtree fetchability no
+                // longer depends on publisher dialability.
                 auto [links_to_fetch, _1] = TraverseCIDsLinks( *node.value() );
-                for ( const auto &[cid, _2] : links_to_fetch )
+                for ( const auto &[link_cid, _2] : links_to_fetch )
                 {
-                    logger_->trace( "Adding route for peer {} and CID {}", peerID.toBase58(), cid.toString().value() );
-                    AddRoute( cid, peerID, address );
+                    logger_->trace( "Adding route for peer {} and CID {}",
+                                    peerID.toBase58(),
+                                    link_cid.toString().value() );
+                    AddRoute( link_cid, peerID, address );
                 }
+
+                // Post-credit teardown (the success-terminal companion
+                // of the RequestNode notify exception): the credit this
+                // callback just recorded consumed the entry's purpose,
+                // so remove it generation-matched NOW - otherwise the
+                // getNode loop's COMPLETED branch would find it still
+                // armed and record a SECOND loop-side serve credit for
+                // the same block. Valid for this deployment's one-block-
+                // per-request pattern (the AttributionEntry note);
+                // selectors/batching would need re-validation.
+                TeardownAttributionIfGeneration( cid, armed->generation );
             }
         }
     }
@@ -918,7 +1237,11 @@ namespace sgns::crdt
     {
         std::lock_guard lock( blacklist_mutex_ );
 
-        uint64_t now = GetCurrentTimestampMs();
+        // SC#2 (02-01): the epoch source is the injected steady clock, so
+        // blacklist expiry is ManualClock-controllable in tests (the getNode
+        // budget keeps its own wall-clock source by design).
+        uint64_t now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>( steady_now_().time_since_epoch() ).count() );
 
         if ( auto [it, inserted] = blacklist_.emplace( peer.toMultihash(), BlacklistEntry( now, 1 ) ); !inserted )
         {
@@ -996,7 +1319,8 @@ namespace sgns::crdt
                 break;
             }
 
-            uint64_t        now   = GetCurrentTimestampMs();
+            uint64_t        now   = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>( steady_now_().time_since_epoch() ).count() );
             BlacklistEntry &entry = it->second;
 
             // If no failures yet, not blacklisted
@@ -1053,6 +1377,15 @@ namespace sgns::crdt
         // only route to a CID turned a temporary backoff into an unfetchable CID
         // until the sender's next rebroadcast re-added it.
         AddToBlackList( peer );
+        // Stats v0 (OBS-01): dial_failures counts connection-class failures
+        // only. This path is reached solely via the
+        // IsConnectionFailureStatus allowlist (RS_CANNOT_CONNECT /
+        // RS_CONNECTION_ERROR / RS_NO_PEERS) - RS_TIMEOUT stays excluded by
+        // construction.
+        if ( auto peer_key = FindPeerKey( peer ) )
+        {
+            RecordPeerDialFailure( *peer_key );
+        }
         return outcome::success();
     }
 
@@ -1120,25 +1453,15 @@ namespace sgns::crdt
         }
     }
 
-    uint64_t GraphsyncDAGSyncer::GetCurrentTimestamp()
-    {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::seconds>( std::chrono::system_clock::now().time_since_epoch() )
-                .count() );
-    }
-
-    uint64_t GraphsyncDAGSyncer::GetCurrentTimestampMs()
-    {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::system_clock::now().time_since_epoch() )
-                .count() );
-    }
-
     void GraphsyncDAGSyncer::RecordCIDFailure( const PeerId &peer, const CID &cid ) const
     {
         std::lock_guard<std::mutex> lock( cid_failures_mutex_ );
         auto                        key = std::make_pair( peer.toMultihash(), cid );
-        cid_failures_[key]              = GetCurrentTimestamp();
+        // SC#2 (02-01): seconds-epoch read from the injected steady clock -
+        // the CID_FAILURE_SUPPRESSION window stays seconds-denominated, now
+        // ManualClock-controllable in tests.
+        cid_failures_[key]              = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>( steady_now_().time_since_epoch() ).count() );
         logger_->debug( "Recorded CID failure: peer {} cannot provide CID {}",
                         peer.toBase58(),
                         cid.toString().value() );
@@ -1158,7 +1481,9 @@ namespace sgns::crdt
         // Short rather than minutes: when the failing peer is the only route (common
         // in small meshes), a long suppression makes the CID unfetchable for the
         // whole window even after the peer recovers.
-        const std::chrono::seconds failure_age{ GetCurrentTimestamp() - it->second };
+        const uint64_t now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>( steady_now_().time_since_epoch() ).count() );
+        const std::chrono::seconds failure_age{ now - it->second };
 
         if ( failure_age > CID_FAILURE_SUPPRESSION )
         {
@@ -1182,6 +1507,202 @@ namespace sgns::crdt
                             peer.toBase58(),
                             cid.toString().value() );
         }
+    }
+
+    uint64_t GraphsyncDAGSyncer::ArmAttribution( const CID &cid, PeerKey peer ) const
+    {
+        std::lock_guard<std::mutex> lock( attribution_mutex_ );
+        const uint64_t              generation = ++attribution_generation_;
+        request_attribution_[cid]               = AttributionEntry{ peer, generation };
+        return generation;
+    }
+
+    boost::optional<GraphsyncDAGSyncer::AttributionEntry> GraphsyncDAGSyncer::LookupAttribution( const CID &cid ) const
+    {
+        std::lock_guard<std::mutex> lock( attribution_mutex_ );
+        if ( auto it = request_attribution_.find( cid ); it != request_attribution_.end() )
+        {
+            return it->second;
+        }
+        return boost::none;
+    }
+
+    void GraphsyncDAGSyncer::TeardownAttributionIfGeneration( const CID &cid, uint64_t generation ) const
+    {
+        std::lock_guard<std::mutex> lock( attribution_mutex_ );
+        if ( auto it = request_attribution_.find( cid );
+             it != request_attribution_.end() && it->second.generation == generation )
+        {
+            request_attribution_.erase( it );
+        }
+    }
+
+    void GraphsyncDAGSyncer::RecordPeerDialAttempt( PeerKey peer ) const
+    {
+        uint64_t new_value = 0;
+        {
+            std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+            new_value = ++peer_stats_[peer].dial_attempts;
+        }
+        logger_->debug( "Peer stats: dial attempt (peer_key {}, dial_attempts {})", peer, new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordPeerServed( PeerKey peer ) const
+    {
+        uint64_t new_value = 0;
+        {
+            std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+            auto                       &stats = peer_stats_[peer];
+            new_value                   = ++stats.blocks_served;
+            stats.last_serve            = steady_now_();
+        }
+        logger_->debug( "Peer stats: block served (peer_key {}, blocks_served {})", peer, new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordPeerDialFailure( PeerKey peer ) const
+    {
+        uint64_t new_value = 0;
+        {
+            std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+            auto                       &stats = peer_stats_[peer];
+            new_value                   = ++stats.dial_failures;
+            stats.last_dial_failure     = steady_now_();
+        }
+        logger_->debug( "Peer stats: dial failure (peer_key {}, dial_failures {})", peer, new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordInFlightBlocked() const
+    {
+        const uint64_t new_value =
+            skip_in_flight_blocked_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: fetch attempt blocked by in-flight request (in_flight_blocked {})", new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordNoRoute() const
+    {
+        const uint64_t new_value = skip_no_route_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: no route entry existed (no_route {})", new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordSkippedBlacklist() const
+    {
+        const uint64_t new_value = skip_skipped_blacklist_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: candidate skipped by connection blacklist (skipped_blacklist {})", new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordSkippedCidSuppression() const
+    {
+        const uint64_t new_value =
+            skip_skipped_cid_suppression_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: candidate skipped by CID-failure suppression (skipped_cid_suppression {})",
+            new_value );
+    }
+
+    void GraphsyncDAGSyncer::RecordBudgetExhausted() const
+    {
+        const uint64_t new_value = skip_budget_exhausted_.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        logger_->debug( "Skip reason: total fetch budget exhausted (budget_exhausted {})", new_value );
+    }
+
+    boost::optional<GraphsyncDAGSyncer::PeerKey> GraphsyncDAGSyncer::FindPeerKey( const PeerId &peer ) const
+    {
+        std::lock_guard lock( registry_mutex_ );
+        if ( auto it = peer_index_.find( peer ); it != peer_index_.end() )
+        {
+            return it->second;
+        }
+        return boost::none;
+    }
+
+    GraphsyncDAGSyncer::PeerStatsSnapshot GraphsyncDAGSyncer::GetPeerStatsSnapshot() const
+    {
+        std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+        return peer_stats_;
+    }
+
+    double GraphsyncDAGSyncer::ReliabilityScore( PeerKey peer ) const
+    {
+        // Copy the entry (or its absence) under the stats mutex; every
+        // arithmetic step below runs lock-free (T-01-07: no callbacks and
+        // no logging under the lock). The decay core is the file-local
+        // helper shared with the getNode route sort (CR-04: one consistent
+        // snapshot + one clock read per sort), so the score semantics stay
+        // single-sourced.
+        boost::optional<PeerReliabilityStats> entry;
+        {
+            std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+            if ( auto it = peer_stats_.find( peer ); it != peer_stats_.end() )
+            {
+                entry = it->second;
+            }
+        }
+        return decayedReliabilityScore( entry, steady_now_(), kStatsIdleHorizon, kStatsDecayFloor );
+    }
+
+    void GraphsyncDAGSyncer::SweepStaleStats()
+    {
+        const auto now    = steady_now_();
+        size_t     erased = 0;
+        {
+            std::lock_guard<std::mutex> lock( peer_stats_mutex_ );
+            for ( auto it = peer_stats_.begin(); it != peer_stats_.end(); )
+            {
+                // An entry is idle when its most recent verified event of
+                // either class is older than the retention horizon.
+                const auto last_activity = std::max( it->second.last_serve, it->second.last_dial_failure );
+                if ( now - last_activity > kStatsIdleHorizon )
+                {
+                    it = peer_stats_.erase( it );
+                    ++erased;
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        // Logging outside the lock (the leaf-helper convention).
+        if ( erased > 0 )
+        {
+            logger_->debug( "Peer stats: idle-retention sweep dropped {} entries (horizon {} min)",
+                            erased,
+                            std::chrono::duration_cast<std::chrono::minutes>( kStatsIdleHorizon ).count() );
+        }
+    }
+
+    GraphsyncDAGSyncer::BlacklistSnapshot GraphsyncDAGSyncer::GetBlacklistSnapshot( const PeerId &peer ) const
+    {
+        BlacklistSnapshot             snapshot;
+        std::lock_guard<std::mutex>   lock( blacklist_mutex_ );
+        if ( auto it = blacklist_.find( peer.toMultihash() ); it != blacklist_.end() )
+        {
+            const auto &entry          = it->second;
+            snapshot.failures         = entry.failures;
+            snapshot.backoff_attempts = entry.backoff_attempts;
+            snapshot.ever_connected   = entry.ever_connected;
+            // Preview only (P13): NEVER the IsOnBlackList expiry write - a
+            // read must not mutate backoff_attempts or timestamp.
+            snapshot.backoff_timeout_ms = entry.failures > 0
+                                              ? getBackoffTimeout( entry.failures - 1, entry.ever_connected )
+                                              : 0;
+        }
+        return snapshot;
+    }
+
+    GraphsyncDAGSyncer::SkipReasonCounters GraphsyncDAGSyncer::GetSkipCounters() const
+    {
+        SkipReasonCounters counters;
+        counters.in_flight_blocked       = skip_in_flight_blocked_.load( std::memory_order_relaxed );
+        counters.no_route                = skip_no_route_.load( std::memory_order_relaxed );
+        counters.skipped_blacklist       = skip_skipped_blacklist_.load( std::memory_order_relaxed );
+        counters.skipped_cid_suppression = skip_skipped_cid_suppression_.load( std::memory_order_relaxed );
+        counters.budget_exhausted        = skip_budget_exhausted_.load( std::memory_order_relaxed );
+        return counters;
+    }
+
+    std::chrono::steady_clock::time_point GraphsyncDAGSyncer::GetSteadyClockNow() const
+    {
+        return steady_now_();
     }
 
     bool GraphsyncDAGSyncer::IsConnectionFailureStatus( ResponseStatusCode code )

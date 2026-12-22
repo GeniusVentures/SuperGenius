@@ -90,7 +90,15 @@ permissions:
   packages: read
 jobs:
   resolve-runners:
-    runs-on: ubuntu-latest
+    # TEMPORARY (2026-11-06, develop 669cb821b applied to cmake.yml;
+    # hand-applied 2026-11-10 to dev_coldstorage_additions, carried to
+    # dev_prioriteroute 2026-12-15): resolve on the self-hosted Ubuntu
+    # runner and pin the FB_* fallbacks below to self-hosted labels too, so
+    # the tag-build matrix lands on our own runners regardless of what the
+    # availability probe reports - GitHub-hosted runners are currently
+    # disabled. Restore 'runs-on: ubuntu-latest' and the GitHub-hosted
+    # FB_* strings to re-enable automatic fallback.
+    runs-on: ["self-hosted", "sg-ubuntu-linux"]
     env:
       GH_TOKEN: ${{ secrets.GNUS_TOKEN_1 }}
     outputs:
@@ -157,14 +165,19 @@ jobs:
           SH_LINUX_ARM='["self-hosted","sg-arm-linux"]'
           SH_WINDOWS='["self-hosted","SG-WIN11"]'
           SH_MAC='["self-hosted","gv-OSX-Large"]'
-          FB_LINUX='["ubuntu-latest"]'
-          FB_LINUX_ARM='["ubuntu-24.04-arm"]'
-          FB_WINDOWS='["windows-2022"]'
-          FB_MAC='["macos-latest"]'
+          # TEMPORARY: fallbacks pinned to the SAME self-hosted labels while
+          # GitHub-hosted runners are disabled - the online/busy probe now
+          # only affects the step-summary diagnostics, and an unavailable
+          # runner queues its label instead of falling back to hosted.
+          FB_LINUX='["self-hosted","sg-ubuntu-linux"]'
+          FB_LINUX_ARM='["self-hosted","sg-arm-linux"]'
+          FB_WINDOWS='["self-hosted","SG-WIN11"]'
+          FB_MAC='["self-hosted","gv-OSX-Large"]'
 
           # Returns the self-hosted label array if at least one matching runner
-          # is online and not busy, otherwise returns the GitHub-hosted fallback.
-          # Match either runner name or label/tag text, case-insensitively.
+          # is online and not busy, otherwise returns the fallback (currently
+          # the same self-hosted label - see TEMPORARY note above). Match either
+          # runner name or label/tag text, case-insensitively.
           pick_runner() {
             local label="$1" self_hosted="$2" fallback="$3"
             if echo "$data" | jq -e --arg L "$label" \
@@ -879,6 +892,14 @@ jobs:
           fi
         env:
           GITHUB_EVENT_INPUTS_TAG: ${{ github.event.inputs.tag }}
+          # GeniusWallet 1b3ac32 (#300) precedent: release view/create are
+          # same-repo Contents operations, which the ephemeral GITHUB_TOKEN
+          # already covers via the workflow-level `permissions: contents:
+          # write` - sidestepping the GNUS_TOKEN_1 PAT's missing Contents
+          # permission (HTTP 403 on all six release steps of run 49490546405).
+          # The job-level GH_TOKEN stays GNUS_TOKEN_1 for the cross-repo
+          # thirdparty/zkLLVM release downloads, which GITHUB_TOKEN cannot do.
+          GH_TOKEN: ${{ github.token }}
 
       - name: Compress build artifacts
         working-directory: ${{github.workspace}}/SuperGenius/${{env.BUILD_DIRECTORY}}
@@ -889,6 +910,10 @@ jobs:
       - name: Release file
         working-directory: ${{github.workspace}}/SuperGenius/${{env.BUILD_DIRECTORY}}
         shell: bash
+        env:
+          # Same fix as the create step: the upload is a same-repo Contents
+          # operation covered by GITHUB_TOKEN's contents: write.
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo -e "Uploading ${FILE_NAME} to release ${TAG_NAME}"
           gh release upload --clobber ${TAG_NAME} ${FILE_NAME}

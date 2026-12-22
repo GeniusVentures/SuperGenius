@@ -116,8 +116,19 @@ jobs:
 
           # Some org-scoped runners do not show up via the repo endpoint for this
           # token, so query both scopes and merge the results.
-          fetch() { gh api "$1/actions/runners" --paginate 2>/dev/null || echo '{"runners":[]}'; }
-          data="$(jq -n --argjson r "$(fetch "/repos/$REPO")" --argjson o "$(fetch "/orgs/$ORG")" \
+          if repo_data="$(gh api "/repos/$REPO/actions/runners" --paginate)"; then
+            echo "Repository runner API query succeeded for $REPO"
+          else
+            echo "Repository runner API query failed for $REPO; continuing with empty repo runner set"
+            repo_data='{"runners":[]}'
+          fi
+          if org_data="$(gh api "/orgs/$ORG/actions/runners" --paginate)"; then
+            echo "Organization runner API query succeeded for $ORG"
+          else
+            echo "Organization runner API query failed for $ORG; continuing with empty org runner set"
+            org_data='{"runners":[]}'
+          fi
+          data="$(jq -n --argjson r "$repo_data" --argjson o "$org_data" \
             '{runners: (($r.runners // []) + ($o.runners // []) | unique_by(.id))}')"
 
           {
@@ -579,6 +590,17 @@ jobs:
         working-directory: ${{ github.workspace }}/SuperGenius/${{ env.BUILD_DIRECTORY }}
         id: create-release-tag
         shell: bash
+        env:
+          # GeniusWallet 1b3ac32 (#300) / SuperGenius 475aa32bd precedent:
+          # gh release delete/view/create are same-repo Contents operations
+          # covered by the workflow-level `permissions: contents: write` -
+          # the ephemeral GITHUB_TOKEN replaces the job-level GNUS_TOKEN_1
+          # PAT, which 403s on release creation. The git push/tag commands
+          # are unaffected: they authenticate via the checkout-persisted
+          # default GITHUB_TOKEN credential (no token: override on
+          # actions/checkout), not this env. The job-level GH_TOKEN stays
+          # GNUS_TOKEN_1 for the cross-repo thirdparty/zkLLVM downloads.
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$IS_TAG" != true ] && gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Deleting existing release/tag $RELEASE_TAG..."
@@ -599,6 +621,10 @@ jobs:
         if: ${{ env.RELEASE == 'true' }}
         working-directory: ${{ github.workspace }}/SuperGenius/${{ env.BUILD_DIRECTORY }}
         shell: bash
+        env:
+          # Same-repo Contents operation - GITHUB_TOKEN covers it via the
+          # workflow-level contents: write. See the create-release-tag note.
+          GH_TOKEN: ${{ github.token }}
         run: gh release upload "$RELEASE_TAG" "$FILE_NAME" --clobber
 
       - name: Restore CTest cost data

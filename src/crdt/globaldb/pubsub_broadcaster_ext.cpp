@@ -370,9 +370,16 @@ namespace sgns::crdt
 
         if ( bpi->addrs_size() <= 0 )
         {
+            // CR-01 (2026-12-18 review): nothing was published, so this must
+            // report FAILURE. Callers gate on success -- the head-broadcast
+            // change gate (60d46ed41) and the joiner-pull TTL (ec513b851)
+            // both record their state only after a successful send, and a
+            // no-op reported as success permanently suppresses later retries
+            // of the identical head set. Failure restores the documented
+            // retry-on-next-tick contract.
             m_logger->warn( "No addresses found for broadcasting." );
             delete bpi;
-            return outcome::success();
+            return outcome::failure( boost::system::error_code{} );
         }
 
         bmsg.set_allocated_peer( bpi );

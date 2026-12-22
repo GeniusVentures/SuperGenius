@@ -1534,6 +1534,17 @@ namespace sgns
         void RequestTrustBootstrapHeads( uint64_t transition_epoch );
 
         /**
+         * @brief Requests the processing channel's pre-subscription heads, retrying until accepted.
+         *
+         * CR-02 (2026-12-18 review): the staged processing listen arms
+         * post-blockchain, so heads announced before the subscription need
+         * this pull. Retries on processing_backfill_interval_ while the
+         * REQUESTS mesh is forming; cancelled only by shutdown (the retry
+         * must survive WAITING_* parks, where the mesh typically forms).
+         */
+        void RequestProcessingHeadBackfill();
+
+        /**
          * @brief Runs versioned database migrations on a detached thread.
          * @param[in] callback Callback invoked with the migration result.
          */
@@ -1733,6 +1744,10 @@ namespace sgns
         std::chrono::seconds trust_bootstrap_sync_interval_{ 15 };
         /// Pending trust discovery retry, protected by lifecycle_mutex_.
         std::optional<libp2p::basic::Scheduler::Handle>    trust_bootstrap_sync_handle_;
+        /// Retry cadence for the deferred processing-channel head backfill (CR-02).
+        std::chrono::seconds processing_backfill_interval_{ 15 };
+        /// Pending processing-channel head backfill retry, protected by lifecycle_mutex_.
+        std::optional<libp2p::basic::Scheduler::Handle>    processing_backfill_handle_;
         std::shared_ptr<boost::asio::steady_timer> bootstrap_walk_timer_; ///< Opt-in recovery continuation timer.
         size_t bootstrap_walk_retry_count_{ 0 }; ///< Incomplete non-empty walks retried for the active database.
         std::unordered_map<libp2p::peer::PeerId, unsigned> reconnect_attempts_;

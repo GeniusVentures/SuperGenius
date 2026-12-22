@@ -15,6 +15,7 @@
 #include <chrono>
 #include <queue>
 #include <unordered_set>
+#include <unordered_map>
 #include <map>
 #include <condition_variable>
 #include <optional>
@@ -30,6 +31,7 @@
 #include "crdt/crdt_heads.hpp"
 #include "crdt/broadcaster.hpp"
 #include "crdt/dagsyncer.hpp"
+#include "crdt/graphsync_dagsyncer.hpp"
 #include "crdt/crdt_options.hpp"
 #include "crdt/crdt_data_filter.hpp"
 #include "crdt/crdt_callback_manager.hpp"
@@ -93,7 +95,45 @@ namespace sgns::crdt
         {
             PENDING,
             COMPLETED,
-            FAILED
+            FAILED,
+            GIVEN_UP ///< Terminal: the failed-root retry ladder exhausted MAX_FAILED_ROOT_RETRIES - distinguishable from FAILED (still-retrying)
+        };
+
+        /// @brief Job-level failure accounting record (OBS-02): the RETAINED
+        ///        reason per root CID. A repeated failure of the same CID
+        ///        overwrites the record in place - attempts incremented,
+        ///        last_failure updated, first_failure preserved, error
+        ///        overwritten with the latest reason.
+        struct FailureRecord
+        {
+            std::error_code                       error;          ///< latest failure reason (empty until one is captured)
+            std::chrono::steady_clock::time_point first_failure{}; ///< when this CID first failed
+            std::chrono::steady_clock::time_point last_failure{};  ///< when this CID last failed
+            uint32_t                              attempts = 0;   ///< total recorded failures for this CID
+        };
+
+        /// @brief Aggregate sync-health snapshot (OBS-01/OBS-02, SC#5): the
+        ///        job-state counts, the five dagsyncer skip-reason counters,
+        ///        the per-peer stats table, the retained failure records, the
+        ///        monotonic give-up counter, and the rollup emission count.
+        /// @note Plain value type - a by-value copy of datastore + dagsyncer
+        ///       state, no references into live state. The skip-counter and
+        ///       per-peer-stats members are typed as exactly the by-value
+        ///       return types of GraphsyncDAGSyncer::GetSkipCounters and
+        ///       GraphsyncDAGSyncer::GetPeerStatsSnapshot (one owning module,
+        ///       no mirrored duplicate structs).
+        struct SyncHealth
+        {
+            size_t                                 pending = 0;       ///< pending_jobs_ in JobStatus::PENDING
+            size_t                                 completed = 0;     ///< pending_jobs_ in JobStatus::COMPLETED
+            size_t                                 failed = 0;        ///< pending_jobs_ in JobStatus::FAILED
+            size_t                                 retrying = 0;      ///< failedRootRetries_ entries still retrying
+            size_t                                 given_up = 0;      ///< pending_jobs_ in JobStatus::GIVEN_UP
+            GraphsyncDAGSyncer::SkipReasonCounters skip_counters{};  ///< the five dagsyncer skip-reason counters
+            GraphsyncDAGSyncer::PeerStatsSnapshot   peer_stats{};     ///< per-peer verification counters
+            std::map<CID, FailureRecord>           failure_records{}; ///< retained job-level failure reasons
+            uint64_t                               given_up_total = 0; ///< monotonic give-up counter
+            uint64_t                               rollup_count = 0;   ///< WARN rollup emissions so far
         };
 
         enum class Error
@@ -307,6 +347,26 @@ namespace sgns::crdt
         outcome::result<JobStatus> GetJobStatus( const CID &cid );
 
         /**
+         * @brief       Aggregate sync-health snapshot (OBS-01/OBS-02, SC#5).
+         * @return      A by-value SyncHealth: job-state counts (pending /
+         *              completed / failed / retrying / given_up), the five
+         *              skip-reason counters, the per-peer stats table, the
+         *              retained failure records, the monotonic give-up
+         *              counter, and the rollup emission count.
+         * @note        Pure snapshot read - never mutates blacklist, backoff,
+         *              or stats state. Blacklist state is read only through
+         *              the dagsyncer's pure snapshot accessor
+         *              (GetBlacklistSnapshot), never the expiry-checking
+         *              IsOnBlackList helper (whose observer effect would let
+         *              health polling itself change dial behavior, P13).
+         *              A datastore built over a non-Graphsync DAGSyncer
+         *              reports the dagsyncer-sourced fields at their
+         *              zeroed/empty defaults - a valid pure read, never an
+         *              error.
+         */
+        SyncHealth GetSyncHealth();
+
+        /**
          * @brief       Broadcast heads for the specified topics
          * @param[in]   topics Vector of topic names to broadcast heads for
          * @return      outcome::success on success, or outcome::failure on error
@@ -447,6 +507,11 @@ namespace sgns::crdt
         friend class PubSubBroadcasterExt;
         friend class ::sgns::Blockchain;
         friend class ::sgns::ValidatorRegistry;
+        /// Logic-level dagsync unit suite (test/src/graphsync) reads the
+        /// private FAILED_ROOT_RETRY_BASE_DELAY for the cross-layer timing
+        /// invariant (CID-suppression strictly below the retry base);
+        /// everything else drives through the public seam.
+        friend class GraphsyncDAGSyncerTest;
 
         struct RootCIDJob
         {
@@ -545,11 +610,19 @@ namespace sgns::crdt
          * @param[in] cids The list of CIDs to broadcast.
          * @param[in] topic The topic to broadcast to.
          * @param[in] peerInfo Optional peer info to avoid repeated GetPeerInfo calls.
+         * @param[in] force_broadcast Bypass the change gate (joiner pulls only:
+         *            BroadcastHeadsForTopics <- RequestHeadBroadcast). Rate-limited
+         *            per topic inside - at most one forced publish per window.
          * @return outcome::success on success, or outcome::failure if an error occurs.
          */
         outcome::result<void> Broadcast( const std::unordered_set<CID>          &cids,
                                          const std::string                      &topic,
-                                         boost::optional<libp2p::peer::PeerInfo> peerInfo = boost::none );
+                                         boost::optional<libp2p::peer::PeerInfo> peerInfo = boost::none,
+                                         bool                                    force_broadcast = false );
+
+        /// Test seam for the forced-broadcast rate limiter: a zero interval
+        /// disables the suppression window (every forced call publishes).
+        void SetForcedBroadcastMinIntervalForTest( std::chrono::steady_clock::duration interval );
 
         /** EncodeBroadcast encodes list of CIDs to CRDT broadcast data
         * @param heads list of CIDs
@@ -637,7 +710,7 @@ namespace sgns::crdt
         void HandleJobProcessingFailure( const RootCIDJob &job );
         void HandleJobProcessingSuccess( const RootCIDJob &job );
         void CleanupFailedJob( const RootCIDJob &job );
-        void MarkJobFailedLocked( const CID &cid, bool schedule_retry );
+        void MarkJobFailedLocked( const CID &cid, bool schedule_retry, std::error_code reason = {} );
         void ScheduleFailedRootRetryLocked( const CID &cid );
         void ClearFailedRootRetryLocked( const CID &cid );
         void RetryDueFailedRoots();
@@ -672,6 +745,25 @@ namespace sgns::crdt
         mutable std::mutex                      workerThreadIdsMutex_;
         std::thread::id                         handleNextThreadId_;
         std::thread::id                         rebroadcastThreadId_;
+
+        /// Change-gated head broadcasts (2026-12-17 memory eval): key is the topic,
+        /// value the FNV-1a hash of the last SUCCESSFULLY broadcast head CID set.
+        /// CrdtDatastore::Broadcast skips re-publishing an identical set: the
+        /// rebroadcast timer (60 s default) and every CRDT write event both
+        /// re-broadcast the FULL unchanged head set, and those semantically
+        /// duplicate payloads accumulate in gossip caches/queues.
+        mutable std::mutex                        lastBroadcastHeadMutex_;
+        std::unordered_map<std::string, uint64_t> lastBroadcastHeadHash_;
+
+        /// Joiner-pull rate limiter (the force_broadcast escape hatch above):
+        /// per-topic timestamp of the last forced publish. At most one forced
+        /// publish per window regardless of requester count; the default 60 s
+        /// window is shorter than gossip's message_cache_lifetime (2 min), so a
+        /// suppressed requester still receives the recent copy via mcache
+        /// replay, and the aggregate stays at the pre-gate heartbeat baseline
+        /// (M servers x 1 publish per window, only while clients pull).
+        std::unordered_map<std::string, std::chrono::steady_clock::time_point> lastForcedBroadcastTime_;
+        std::chrono::steady_clock::duration forcedBroadcastMinInterval_{ std::chrono::seconds( 60 ) };
 
         std::atomic<bool>       closeStarted_                  = false;
         std::atomic<bool>       dagWorkerJobListThreadRunning_ = false;
@@ -713,6 +805,10 @@ namespace sgns::crdt
         CRDTCallbackManager crdt_cb_manager_;
 
         std::map<CID, JobStatus> pending_jobs_;
+        // Job-level failure accounting (OBS-02): the retained reason per root
+        // CID, key-ordered (std::map) so the rollup's record summary iterates
+        // deterministically. Guarded by dagWorkerMutex_ beside pending_jobs_.
+        std::map<CID, FailureRecord> failure_records_;
 
         // Local retry of failed external root fetches. Waiting for the sender's next
         // rebroadcast (60s default) to retry made one transient dial failure stall CRDT
@@ -737,11 +833,30 @@ namespace sgns::crdt
         // Mirrors failedRootRetries_.size() so the worker loop can skip the mutex
         // when there is nothing to retry (the common steady state).
         std::atomic<size_t> failedRootRetryCount_{ 0 };
+
+        // Sync-health rollup (OBS-01/SC#5, D-06): a session-visible cadence
+        // without log spam - per-event lines stay debug-level, ONE WARN-level
+        // aggregate line per interval riding the worker tick. 60 s also
+        // doubles as the stats-only idle-retention eviction cadence
+        // (SweepStaleStats), so NO dedicated timer exists anywhere (the
+        // worker loop's 500 ms tick is the only driver).
+        static constexpr std::chrono::seconds kSyncHealthRollupInterval{ 60 };
+        // Rollup gate timestamp, guarded by dagWorkerMutex_ (written only by
+        // the single DAG worker inside the gate). Initialized in the
+        // constructor from the dagsyncer's injected clock (through the typed
+        // cast) so the first rollup fires at construction + interval, never
+        // on the first worker tick - no zero-data startup rollup line.
+        std::chrono::steady_clock::time_point last_rollup_{};
+        // Monotonic rollup / give-up counters (the failedRootRetryCount_
+        // atomic-mirror pattern: relaxed - the single worker is the sole
+        // writer, snapshot readers never block it).
+        std::atomic<uint64_t> rollup_count_{ 0 };
+        std::atomic<uint64_t> given_up_count_{ 0 };
         bool                has_full_node_topic_;
         std::atomic_bool    shutdown_started_{ false };
 
         void MarkJobPending( const CID &cid );
-        void MarkJobFailed( const CID &cid );
+        void MarkJobFailed( const CID &cid, std::error_code reason );
 
         // Cache for CID string representations to avoid repeated base58 encoding
         mutable std::map<CID, std::string> cid_string_cache_;

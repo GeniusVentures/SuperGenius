@@ -7,9 +7,12 @@
 #include "storage/database_error.hpp"
 #include <google/protobuf/unknown_field_set.h>
 #include <ipfs_lite/ipld/impl/ipld_node_impl.hpp>
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <boost/format.hpp>
 
 OUTCOME_CPP_DEFINE_CATEGORY_3( sgns::crdt, CrdtDatastore::Error, e )
@@ -39,6 +42,38 @@ namespace sgns::crdt
 {
 
     using CRDTBroadcast = pb::CRDTBroadcast;
+
+    /// @brief  Order-independent hash of a topic + head CID set (change-gate key).
+    ///         Sorting the CID strings makes the hash independent of the
+    ///         unordered_set iteration order, so the same head set always gates.
+    static uint64_t HashHeadSet( const std::string &topic, const std::unordered_set<CID> &cids )
+    {
+        std::vector<std::string> cid_strings;
+        cid_strings.reserve( cids.size() );
+        for ( const auto &cid : cids )
+        {
+            auto str = cid.toString();
+            cid_strings.push_back( str.has_value() ? str.value() : std::string( "<invalid>" ) );
+        }
+        std::sort( cid_strings.begin(), cid_strings.end() );
+        uint64_t hash = 14695981039346656037ULL; // FNV-1a 64-bit offset basis
+        auto    fold  = [&hash]( const std::string &s )
+        {
+            for ( const char c : s )
+            {
+                hash ^= static_cast<uint8_t>( c );
+                hash *= 1099511628211ULL; // FNV-1a 64-bit prime
+            }
+            hash ^= 0x1f; // element separator
+            hash *= 1099511628211ULL;
+        };
+        fold( topic );
+        for ( const auto &s : cid_strings )
+        {
+            fold( s );
+        }
+        return hash;
+    }
 
     std::shared_ptr<CrdtDatastore> CrdtDatastore::New( std::shared_ptr<RocksDB>     aDatastore,
                                                        const HierarchicalKey       &aKey,
@@ -105,6 +140,58 @@ namespace sgns::crdt
                             {
                                 dagThreadRunning = false;
                                 continue;
+                            }
+
+                            // Sync-health rollup gate (OBS-01/SC#5, D-06): rides
+                            // the existing 500 ms worker tick - NO dedicated
+                            // timer. The gate reads the dagsyncer's injected
+                            // clock (the single time authority through
+                            // GetSteadyClockNow), so the cadence is deterministic
+                            // under a scripted clock. The per-tick
+                            // dynamic_pointer_cast is a cheap RTTI check plus a
+                            // refcount bump on an already-held pointer; a null
+                            // cast (CustomDagSyncer-backed datastore) skips the
+                            // gate entirely with zero observable effect.
+                            if ( auto graphsync_syncer =
+                                     std::dynamic_pointer_cast<GraphsyncDAGSyncer>( self->dagSyncer_ ) )
+                            {
+                                const auto now     = graphsync_syncer->GetSteadyClockNow();
+                                bool rollup_due = false;
+                                {
+                                    std::lock_guard<std::mutex> rollup_lock( self->dagWorkerMutex_ );
+                                    rollup_due = ( now - self->last_rollup_ ) >= kSyncHealthRollupInterval;
+                                }
+                                if ( rollup_due )
+                                {
+                                    // The rollup doubles as the stats-eviction cadence
+                                    // (D-06): sweep first, then summarize what survived.
+                                    graphsync_syncer->SweepStaleStats();
+                                    const auto health = self->GetSyncHealth();
+                                    self->logger_->warn(
+                                        "CRDT sync health rollup #{}: jobs pending={} completed={} failed={} "
+                                        "retrying={} given_up={} (given_up_total={}) | skip counters: no_route={} "
+                                        "skipped_blacklist={} skipped_cid_suppression={} budget_exhausted={} "
+                                        "in_flight_blocked={} | failure_records={} | peer stats entries={}",
+                                        health.rollup_count + 1,
+                                        health.pending,
+                                        health.completed,
+                                        health.failed,
+                                        health.retrying,
+                                        health.given_up,
+                                        health.given_up_total,
+                                        health.skip_counters.no_route,
+                                        health.skip_counters.skipped_blacklist,
+                                        health.skip_counters.skipped_cid_suppression,
+                                        health.skip_counters.budget_exhausted,
+                                        health.skip_counters.in_flight_blocked,
+                                        health.failure_records.size(),
+                                        health.peer_stats.size() );
+                                    {
+                                        std::lock_guard<std::mutex> rollup_lock( self->dagWorkerMutex_ );
+                                        self->last_rollup_ = now;
+                                    }
+                                    self->rollup_count_.fetch_add( 1, std::memory_order_relaxed );
+                                }
                             }
 
                             // One recovery block per iteration leaves regular jobs able to progress.
@@ -830,6 +917,24 @@ namespace sgns::crdt
         logger_            = options_->logger;
         numberOfDagWorkers = options_->numWorkers;
 
+        // Sync-health rollup gate seed (OBS-01/D-06): the FIRST rollup fires
+        // at construction + kSyncHealthRollupInterval, never on the first
+        // worker tick (no zero-data startup rollup line). The clock is the
+        // dagsyncer's single injected time authority, reached through the
+        // same typed cast the worker loop's gate uses (dagSyncer_ is the
+        // abstract DAGSyncer; the Graphsync-specific accessors are not
+        // virtuals on the shared interface by design - a use-site downcast
+        // is the smaller mechanism than leaking skip counters and the
+        // injected clock into every DAGSyncer implementor). A null cast
+        // (CustomDagSyncer fixtures) leaves the default epoch, which is
+        // never consulted because the gate sits inside the same null guard.
+        // The constructor runs before New launches the worker threads, so
+        // the plain-member write happens-before worker start.
+        if ( auto graphsync_syncer = std::dynamic_pointer_cast<GraphsyncDAGSyncer>( dagSyncer_ ) )
+        {
+            last_rollup_ = graphsync_syncer->GetSteadyClockNow();
+        }
+
         heads_ = std::make_shared<CrdtHeads>( dataStore_, aKey.ChildString( std::string( headsNamespace_ ) ) );
 
         size_t   numberOfHeads = 0;
@@ -1135,7 +1240,13 @@ namespace sgns::crdt
                     {
                         std::lock_guard lock( dagWorkerMutex_ );
                         auto            it = pending_jobs_.find( bCastHeadCID );
-                        if ( it != pending_jobs_.end() && it->second == JobStatus::FAILED )
+                        // CR-02: GIVEN_UP is restartable by rebroadcast exactly as
+                        // FAILED is - the give-up design's stated backstop. The
+                        // cumulative given_up_total counter is deliberately NOT
+                        // reset (it counts historical give-ups); the current-state
+                        // given_up count drops as the entry leaves the terminal.
+                        if ( it != pending_jobs_.end()
+                             && ( it->second == JobStatus::FAILED || it->second == JobStatus::GIVEN_UP ) )
                         {
                             pending_jobs_.erase( it );
                             // A fresh broadcast restarts the local retry budget.
@@ -1189,7 +1300,7 @@ namespace sgns::crdt
         auto root_job_result = CreateRootJob( aCid );
         if ( root_job_result.has_failure() )
         {
-            MarkJobFailed( aCid );
+            MarkJobFailed( aCid, root_job_result.error() );
             return root_job_result.as_failure();
         }
         logger_->debug( "{}: root job created for root CID {}", __func__, aCid.toString().value() );
@@ -1197,7 +1308,7 @@ namespace sgns::crdt
         auto links_result = GetLinksToFetch( root_job_result.value() );
         if ( links_result.has_failure() )
         {
-            MarkJobFailed( aCid );
+            MarkJobFailed( aCid, links_result.error() );
             return links_result.as_failure();
         }
         logger_->debug( "{}: {} link(s) discovered for root CID {}",
@@ -1208,7 +1319,7 @@ namespace sgns::crdt
         auto fetch_result = FetchNodes( root_job_result.value(), links_result.value() );
         if ( fetch_result.has_failure() )
         {
-            MarkJobFailed( aCid );
+            MarkJobFailed( aCid, fetch_result.error() );
             return fetch_result.as_failure();
         }
         logger_->debug( "{}: fetch complete for root CID {}", __func__, aCid.toString().value() );
@@ -1734,7 +1845,11 @@ namespace sgns::crdt
                 continue;
             }
 
-            auto broadcastResult = Broadcast( it->second, topic_name, peerInfo );
+            // Joiner-directed (sole caller: GlobalDB::RequestHeadBroadcast,
+            // the signed HeadRequest response): force past the change gate,
+            // rate-limited per topic inside Broadcast so concurrent requesters
+            // amortize into one publish per window.
+            auto broadcastResult = Broadcast( it->second, topic_name, peerInfo, /*force_broadcast=*/true );
             if ( broadcastResult.has_failure() )
             {
                 logger_->error( "BroadcastHeadsForTopics: Broadcast failed for topic {}", topic_name );
@@ -1896,7 +2011,8 @@ namespace sgns::crdt
 
     outcome::result<void> CrdtDatastore::Broadcast( const std::unordered_set<CID>          &cids,
                                                     const std::string                      &topic,
-                                                    boost::optional<libp2p::peer::PeerInfo> peerInfo )
+                                                    boost::optional<libp2p::peer::PeerInfo> peerInfo,
+                                                    bool                                    force_broadcast )
     {
         if ( !broadcast_enabled_ )
         {
@@ -1914,6 +2030,47 @@ namespace sgns::crdt
             logger_->error( "{}: Cids Empty, Failed to broadcast", __func__ );
             return outcome::success();
         }
+
+        const uint64_t head_hash = HashHeadSet( topic, cids );
+        if ( force_broadcast )
+        {
+            // Joiner pull (sole caller chain: BroadcastHeadsForTopics <-
+            // GlobalDB::RequestHeadBroadcast <- the signed HeadRequest
+            // handler): bypasses the change gate, but is rate-limited per
+            // topic so N concurrent requesters amortize into one publish.
+            // The default 60 s window is shorter than gossip's
+            // message_cache_lifetime (2 min), so a suppressed requester is
+            // still served by the recent copy replaying from mesh mcaches;
+            // a parked client's retry loop re-pulls after expiry otherwise.
+            // Aggregate bound: M servers x 1 publish per window = the
+            // pre-gate heartbeat baseline, only while clients actually pull.
+            std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+            const auto                  now  = std::chrono::steady_clock::now();
+            const auto                  last = lastForcedBroadcastTime_.find( topic );
+            if ( last != lastForcedBroadcastTime_.end()
+                 && ( now - last->second ) < forcedBroadcastMinInterval_ )
+            {
+                logger_->debug( "{}: forced broadcast for topic {} suppressed (last forced {} s ago)",
+                                __func__,
+                                topic,
+                                std::chrono::duration_cast<std::chrono::seconds>( now - last->second ).count() );
+                return outcome::success();
+            }
+        }
+        else
+        {
+            // Change gate: skip re-publishing a head set identical to this topic's
+            // last SUCCESSFUL broadcast (both the rebroadcast timer and the write-event
+            // path land here). The hash is recorded only after the broadcaster accepted
+            // the payload, so a failed send retries on the next tick.
+            std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+            const auto                  it = lastBroadcastHeadHash_.find( topic );
+            if ( ( it != lastBroadcastHeadHash_.end() ) && ( it->second == head_hash ) )
+            {
+                return outcome::success();
+            }
+        }
+
         auto encodedBufferResult = EncodeBroadcast( cids );
         if ( encodedBufferResult.has_failure() )
         {
@@ -1927,7 +2084,21 @@ namespace sgns::crdt
             logger_->error( "{}: Broadcaster failed to broadcast", __func__ );
             return outcome::failure( bcastResult.error() );
         }
+        {
+            std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+            lastBroadcastHeadHash_[topic] = head_hash;
+            if ( force_broadcast )
+            {
+                lastForcedBroadcastTime_[topic] = std::chrono::steady_clock::now();
+            }
+        }
         return outcome::success();
+    }
+
+    void CrdtDatastore::SetForcedBroadcastMinIntervalForTest( std::chrono::steady_clock::duration interval )
+    {
+        std::lock_guard<std::mutex> lock( lastBroadcastHeadMutex_ );
+        forcedBroadcastMinInterval_ = interval;
     }
 
     outcome::result<std::shared_ptr<CrdtDatastore::IPLDNode>> CrdtDatastore::CreateIPLDNode(
@@ -2102,6 +2273,24 @@ namespace sgns::crdt
                     logger_->error( "WaitForJob: CID {} processing failed", cid_string_result.value() );
                     return outcome::failure( Error::NODE_CREATION );
                 }
+                if ( it->second == JobStatus::GIVEN_UP )
+                {
+                    // CR-03: GIVEN_UP is terminal - return the failure NOW,
+                    // never fall through to the wait (the predicate below
+                    // returns true for ANY non-PENDING status, so an unhandled
+                    // terminal busy-spins holding dagWorkerMutex_ until the
+                    // 20-minute deadline, starving every worker and every
+                    // mutex-taking snapshot read). The entry is deliberately
+                    // NOT erased: the given-up state stays queryable for
+                    // health observers (GetSyncHealth's given_up count) until
+                    // a rebroadcast restart or a later MarkJobPending
+                    // overwrites it.
+                    logger_->warn(
+                        "WaitForJob: CID {} given up after max retries - local retries ended, "
+                        "rebroadcast remains the backstop",
+                        cid_string_result.value() );
+                    return outcome::failure( Error::NODE_CREATION );
+                }
             }
             else
             {
@@ -2123,6 +2312,10 @@ namespace sgns::crdt
                 continue;
             }
 
+            // The predicate/handler pair is exhaustive over JobStatus:
+            // PENDING waits here; every other status (COMPLETED, FAILED,
+            // GIVEN_UP) has an explicit handler in the loop body above, so
+            // no terminal status can reach this wait and spin unhandled.
             const auto wait_until = next_log_time < deadline ? next_log_time : deadline;
             dagWorkerCv_.wait_until( lock,
                                      wait_until,
@@ -2156,19 +2349,36 @@ namespace sgns::crdt
         }
     }
 
-    void CrdtDatastore::MarkJobFailed( const CID &cid )
+    void CrdtDatastore::MarkJobFailed( const CID &cid, std::error_code reason )
     {
         {
             std::lock_guard lock( dagWorkerMutex_ );
             // Only external root jobs reach MarkJobFailed (HandleRootCIDBlock).
-            MarkJobFailedLocked( cid, /*schedule_retry=*/true );
+            MarkJobFailedLocked( cid, /*schedule_retry=*/true, reason );
         }
         dagWorkerCv_.notify_all();
     }
 
-    void CrdtDatastore::MarkJobFailedLocked( const CID &cid, bool schedule_retry )
+    void CrdtDatastore::MarkJobFailedLocked( const CID &cid, bool schedule_retry, std::error_code reason )
     {
         pending_jobs_[cid] = JobStatus::FAILED;
+        // FailureRecord (OBS-02): the job-level reason is RETAINED per CID.
+        // A repeated failure updates the record in place - attempts
+        // incremented, last_failure refreshed, first_failure preserved on
+        // the first write. A caller without a concrete reason (mid-
+        // processing failures) keeps the previously captured reason rather
+        // than clobbering it with an empty error code.
+        auto &record        = failure_records_[cid];
+        record.last_failure = std::chrono::steady_clock::now();
+        if ( record.attempts == 0 )
+        {
+            record.first_failure = record.last_failure;
+        }
+        ++record.attempts;
+        if ( reason )
+        {
+            record.error = reason;
+        }
         if ( schedule_retry )
         {
             ScheduleFailedRootRetryLocked( cid );
@@ -2183,7 +2393,23 @@ namespace sgns::crdt
         {
             // Give up locally; the sender's periodic rebroadcast remains as backstop.
             failedRootRetries_.erase( cid );
+            // OBS-02: the give-up is an EXPLICIT terminal state distinguishable
+            // from still-retrying FAILED, plus a monotonic counter for the
+            // aggregate health surface - "given up, waiting for rebroadcast"
+            // is queryable without log forensics.
+            pending_jobs_[cid] = JobStatus::GIVEN_UP;
+            given_up_count_.fetch_add( 1, std::memory_order_relaxed );
             logger_->warn( "ScheduleFailedRootRetry: giving up local retries for CID {}", cid.toString().value() );
+            // CR-03: the give-up transition itself wakes its waiters. Every
+            // path to GIVEN_UP (the MarkJobFailed walk, RetryDueFailedRoots,
+            // and the ScheduleFailedRootRetryForTest seam) runs under
+            // dagWorkerMutex_, and MarkJobFailed's outer notify is bypassed by
+            // direct ScheduleFailedRootRetryLocked callers - without this
+            // notify, a blocked WaitForJob waiter sleeps to the 30 s progress
+            // tick and then spins holding the mutex to the 20-minute deadline.
+            // Notifying under the lock is legal: the woken waiter re-acquires
+            // on the unlock.
+            dagWorkerCv_.notify_all();
         }
         else
         {
@@ -2352,6 +2578,49 @@ namespace sgns::crdt
             return it->second;
         }
         return outcome::failure( boost::system::error_code{} );
+    }
+
+    CrdtDatastore::SyncHealth CrdtDatastore::GetSyncHealth()
+    {
+        // The GetJobStatus snapshot shape (OBS-02): aggregate counts computed
+        // under dagWorkerMutex_ (job states from pending_jobs_, retrying from
+        // failedRootRetries_, failure records copied by value); the
+        // dagsyncer-sourced fields read through the same typed cast the
+        // worker-loop gate uses - a null cast (non-Graphsync DAGSyncer)
+        // leaves them at their zeroed/empty defaults rather than erroring.
+        // No dialing, no mutation, no expiry-checking reads (P13).
+        SyncHealth health;
+        {
+            std::lock_guard lock( dagWorkerMutex_ );
+            for ( const auto &[job_cid, status] : pending_jobs_ )
+            {
+                switch ( status )
+                {
+                    case JobStatus::PENDING:
+                        ++health.pending;
+                        break;
+                    case JobStatus::COMPLETED:
+                        ++health.completed;
+                        break;
+                    case JobStatus::FAILED:
+                        ++health.failed;
+                        break;
+                    case JobStatus::GIVEN_UP:
+                        ++health.given_up;
+                        break;
+                }
+            }
+            health.retrying        = failedRootRetries_.size();
+            health.failure_records = failure_records_;
+        }
+        health.given_up_total = given_up_count_.load( std::memory_order_relaxed );
+        health.rollup_count   = rollup_count_.load( std::memory_order_relaxed );
+        if ( auto graphsync_syncer = std::dynamic_pointer_cast<GraphsyncDAGSyncer>( dagSyncer_ ) )
+        {
+            health.skip_counters = graphsync_syncer->GetSkipCounters();
+            health.peer_stats    = graphsync_syncer->GetPeerStatsSnapshot();
+        }
+        return health;
     }
 
     outcome::result<void> CrdtDatastore::PrintDAG()

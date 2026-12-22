@@ -3,12 +3,18 @@ addtest(crdt_test
     crdt_set_test.cpp
     crdt_heads_test.cpp
     crdt_datastore_test.cpp
+    crdt_datastore_sync_health_test.cpp
     crdt_atomic_transaction_test.cpp
     crdt_erase_test.cpp
     crdt_priority_delta_keys_test.cpp
     crdt_custom_broadcaster.cpp
     crdt_mirror_broadcaster.cpp
     crdt_custom_dagsyncer.cpp
+    # The Graphsync test double compiled per-target (dagsync-reliability
+    # plan 01-03): the sync-health fixture builds CrdtDatastore over a real
+    # GraphsyncDAGSyncer driven by FakeGraphsync + ManualClock. The
+    # graphsync_dagsyncer_test target keeps its own copy.
+    ../graphsync/fake_graphsync.cpp
 )
 
 include_directories(
@@ -50,6 +56,10 @@ target_compile_definitions(crdt_test PRIVATE
 addtest(globaldb_integration_test
     globaldb_integration.cpp
     globaldb_erase_test.cpp
+    # dagsync-reliability plan 01-04: the multi-node fleet riding the same
+    # target - real GossipPubSub swarm scenarios asserted through the
+    # GlobalDB::GetDagSyncer snapshot accessors.
+    globaldb_reliability_test.cpp
 )
 
 
