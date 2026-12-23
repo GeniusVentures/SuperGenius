@@ -1,3 +1,5 @@
+@AGENTS.md
+
 # SuperGenius (GNUS.AI Super Genius blockchain)
 
 C++ blockchain project: `src/`, `evmrelay`, `gRPCForSuperGenius`, `ProofSystem`, `GeniusKDF`, build logic under `cmake/`. Check `AgentDocs/` first (AGENT_MISTAKES.md, Architecture.md, CHECKPOINT.md) — per the global rules — and see the global CLAUDE.md for coding standards.

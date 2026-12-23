@@ -38,7 +38,7 @@
     "subagent_timeout": 300000,
     "context_coverage_gate": true,
     "code_review": true,
-    "code_review_depth": "thorough",
+    "code_review_depth": "standard",
     "code_review_command": "claude -p --model glm-5.2",
     "code_review_auto_fix": true,
     "pattern_mapper": true,
@@ -61,8 +61,41 @@
     "auto_fix_review_issues": true,
     "pr_body_sections": []
   },
-  "agent_skills": {},
+  "agent_skills": {
+    "gsd-planner": [
+      "global:architecture-memory",
+      "global:architecture-review",
+      "global:gsd-consistency-review"
+    ],
+    "gsd-plan-checker": [
+      "global:architecture-memory",
+      "global:architecture-review",
+      "global:gsd-consistency-review"
+    ],
+    "gsd-executor": [
+      "global:architecture-memory"
+    ],
+    "gsd-verifier": [
+      "global:architecture-memory",
+      "global:architecture-review",
+      "global:gsd-consistency-review"
+    ],
+    "gsd-code-reviewer": [
+      "global:architecture-memory",
+      "global:architecture-review",
+      "global:gsd-consistency-review",
+      "global:codex-review"
+    ]
+  },
   "features": {},
   "resolve_model_ids": "omit",
-  "runtime": "codex"
+  "runtime": "codex",
+  "review": {
+    "models": {
+      "codex": "gpt-6.3-astra"
+    },
+    "default_reviewers": [
+      "codex"
+    ]
+  }
 }
