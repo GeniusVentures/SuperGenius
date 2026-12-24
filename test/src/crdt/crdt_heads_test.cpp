@@ -151,4 +151,59 @@ namespace sgns::crdt
         EXPECT_TRUE( heads_size == 2 );
         EXPECT_TRUE( maxHeight == height1 );
     }
+
+    TEST( CrdtHeadsTest, TestHeadsReloadRestoresNestedTopics )
+    {
+        const std::string strNamespace = "/namespace";
+        const auto        hKey         = HierarchicalKey( strNamespace );
+        const uint64_t    height1      = 10;
+        const uint64_t    height2      = 11;
+
+        // A topic is free to span several key segments: downstream stores
+        // replicate on names such as "gcs/membership/replication".
+        const std::string flatTopic   = "topic";
+        const std::string nestedTopic = "nested/restart/topic";
+
+        const CID cid1 = CID( CID::Version::V1,
+                              CID::Multicodec::SHA2_256,
+                              Multihash::create( HashType::sha256, "0123456789ABCDEF0123456789ABCDEF"_unhex ).value() );
+
+        const CID cid2 = CID( CID::Version::V1,
+                              CID::Multicodec::SHA2_256,
+                              Multihash::create( HashType::sha256, "1123456789ABCDEF0123456789ABCDEF"_unhex ).value() );
+
+        // Remove leftover database
+        std::string databasePath = "supergenius_crdt_heads_test_reload_nested_topics";
+        test::removeAllWithRetry( databasePath );
+
+        // Create new database
+        rocksdb::Options options;
+        options.create_if_missing = true; // intentionally
+
+        {
+            auto dataStoreResult = rocksdb::create( databasePath, options );
+            auto dataStore       = dataStoreResult.value();
+
+            CrdtHeads crdtHeads( dataStore, hKey );
+            EXPECT_OUTCOME_TRUE_1( crdtHeads.Add( cid1, height1, flatTopic ) );
+            EXPECT_OUTCOME_TRUE_1( crdtHeads.Add( cid2, height2, nestedTopic ) );
+        }
+
+        // Reopen the same datastore: the constructor primes its cache from storage.
+        auto      reopenResult = rocksdb::create( databasePath, options );
+        auto      dataStore    = reopenResult.value();
+        CrdtHeads reopened( dataStore, hKey );
+
+        EXPECT_EQ( reopened.IsHead( cid1, flatTopic ), true );
+        EXPECT_OUTCOME_EQ( reopened.GetHeadHeight( cid1, flatTopic ), height1 );
+
+        EXPECT_EQ( reopened.IsHead( cid2, nestedTopic ), true );
+        EXPECT_OUTCOME_EQ( reopened.GetHeadHeight( cid2, nestedTopic ), height2 );
+
+        // The nested topic must reload whole, never as one of its prefixes.
+        EXPECT_EQ( reopened.IsHead( cid2, "nested" ), false );
+        EXPECT_EQ( reopened.IsHead( cid2, "nested/restart" ), false );
+
+        EXPECT_OUTCOME_EQ( reopened.GetLength(), 2 );
+    }
 }
