@@ -1201,3 +1201,59 @@ TEST_F( TransactionManagerRecoveryTest, SyncingExitNormalSyncPathDoesNotDependOn
     EXPECT_EQ( manager_->GetState(), sgns::TransactionManager::State::READY );
     EXPECT_FALSE( sgns::TransactionManagerPendingLifecycleTestAccess::SyncingWindowIsArmed( *manager_ ) );
 }
+
+TEST_F( TransactionManagerPreviousHashTest, IsEscrowPayableRequiresConfirmedUnspentEscrow )
+{
+    EXPECT_FALSE( manager_->IsEscrowPayable( "" ) );
+    EXPECT_FALSE( manager_->IsEscrowPayable( "/no/such/escrow" ) );
+
+    auto mint = MakeTransaction( 0 );
+    StoreCertificate( mint );
+    StoreTransaction( mint );
+    ProcessStoredTransaction( mint );
+    auto &utxos = account_->GetUTXOManager();
+    ASSERT_EQ( utxos.GetBalance(), 1U );
+    EXPECT_FALSE( manager_->IsEscrowPayable( sgns::TransactionManager::GetTransactionPath( *mint ) ) );
+
+    const std::string escrow_lock = "0x" + std::string( 64, '1' );
+    auto              params      = utxos.CreateTxParameter( 1, escrow_lock, kTokenId );
+    ASSERT_TRUE( params.has_value() );
+    auto dag = MakeDAG( account_->ReserveNextNonce(), mint->GetHash() );
+    dag.set_uncle_hash( escrow_lock );
+    auto escrow = std::make_shared<sgns::EscrowTransaction>(
+        sgns::EscrowTransaction::New( std::move( params.value() ), 1, std::move( dag ) ) );
+    escrow->MakeSignature( *account_ );
+
+    // The job carries a separate copy of the escrow before its certificate arrives.
+    sgns::base::Buffer data;
+    data.put( escrow->SerializeByteVector() );
+    ASSERT_TRUE( db_->Put( sgns::crdt::HierarchicalKey( escrow_lock ), data, { "CRDT.Datastore.TEST.Channel" } )
+                     .has_value() );
+    EXPECT_FALSE( manager_->IsEscrowPayable( escrow_lock ) );
+
+    const auto outputs = escrow->GetProducedUTXOs();
+    ASSERT_TRUE( outputs.has_value() );
+    ASSERT_FALSE( outputs->empty() );
+    ASSERT_TRUE( utxos.PutUTXO( outputs->front(), escrow_lock ).has_value() );
+    ASSERT_TRUE( utxos.GetUnconsumedUTXO( outputs->front().GetTxID(), 0 ).has_value() );
+    EXPECT_FALSE( manager_->IsEscrowPayable( escrow_lock ) );
+
+    StoreCertificate( escrow );
+    StoreTransaction( escrow );
+    ProcessStoredTransaction( escrow );
+    ASSERT_EQ( utxos.GetBalance( escrow_lock ), 1U );
+    EXPECT_TRUE( manager_->IsEscrowPayable( escrow_lock ) );
+
+    const auto hash = sgns::base::Hash256::fromReadableString( escrow->GetHash() );
+    ASSERT_TRUE( hash.has_value() );
+    const sgns::InputUTXOInfo input{ hash.value(), 0, {} };
+    const auto consumed = utxos.ConsumeUTXOs( { input }, escrow_lock );
+    ASSERT_TRUE( consumed.has_value() );
+    ASSERT_TRUE( consumed.value() );
+    EXPECT_FALSE( manager_->IsEscrowPayable( escrow_lock ) );
+
+    ASSERT_TRUE( utxos.RestoreConsumedUTXOs( { input }, escrow_lock ).has_value() );
+    EXPECT_TRUE( manager_->IsEscrowPayable( escrow_lock ) );
+    manager_->Stop();
+    EXPECT_FALSE( manager_->IsEscrowPayable( escrow_lock ) );
+}

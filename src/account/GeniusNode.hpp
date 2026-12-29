@@ -42,7 +42,6 @@
 #include "processing/impl/processing_subtask_result_storage_impl.hpp"
 #include "processing/processing_service.hpp"
 #include "singleton/IComponent.hpp"
-#include "processing/processing_task_queue.hpp"
 #include "blockchain/Blockchain.hpp"
 #include <boost/algorithm/string/replace.hpp>
 #include <ipfs_lite/ipfs/graphsync/impl/network/network.hpp>
@@ -55,6 +54,11 @@
 namespace sgns::ipfs_bitswap
 {
     class Bitswap;
+}
+
+namespace sgns::processing
+{
+    class TaskQueueImpl;
 }
 
 // Forward declarations for BURN-02/BURN-03 quorum-wiring types (full includes live in GeniusNode.cpp).
@@ -1190,7 +1194,7 @@ namespace sgns
 
         std::shared_ptr<TransactionManager> transaction_manager_; ///< Transaction service.
 
-        std::shared_ptr<processing::ProcessingTaskQueue>      task_queue_;          ///< Processing task queue.
+        std::shared_ptr<processing::TaskQueueImpl>            task_queue_;          ///< Processing task queue.
         std::shared_ptr<processing::ProcessingCoreImpl>       processing_core_;     ///< Processing engine core.
         std::shared_ptr<processing::SubTaskResultStorageImpl> task_result_storage_; ///< Subtask result store.
         std::shared_ptr<processing::ProcessingServiceImpl>    processing_service_;  ///< Processing network service.
@@ -1498,6 +1502,9 @@ namespace sgns
          * @return True when processing modules are constructed.
          */
         bool InitProcessingModules();
+
+        /// Called under lifecycle_mutex_ when either the queue or its manager is published.
+        void RefreshTaskPayableCheck();
 
         /**
          * @brief Returns the processing channel topic scoped to this node's network identity.

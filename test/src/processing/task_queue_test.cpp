@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -202,6 +203,41 @@ public:
 
     ~TaskQueueImplTest() override = default;
 
+    void Enqueue( const std::string &id, const std::string &escrowPath = "" )
+    {
+        ASSERT_TRUE( queue_->EnqueueTask( MakeTask( id, escrowPath ), { MakeSubTask( id, "sub_1" ) } ).has_value() );
+    }
+
+    void StoreResultRecord( const std::string &id )
+    {
+        // Simulate the result arriving before the claimable entry is removed.
+        SGProcessing::TaskResult result;
+        *result.add_subtask_results() = MakeSubTaskResult( "sub_1", "ipfs://result" );
+        base::Buffer data;
+        data.put( result.SerializeAsString() );
+        ASSERT_TRUE( db_->Put( crdt::HierarchicalKey( TaskKeys::ResultTaskKey( id ) ), data, { topic_ } ).has_value() );
+        ASSERT_TRUE( queue_->IsTaskCompleted( id ) );
+        ASSERT_TRUE( db_->Get( crdt::HierarchicalKey( TaskKeys::ClaimableTaskKey( id ) ) ).has_value() );
+    }
+
+    crdt::HierarchicalKey LockKey( const std::string &id ) const
+    {
+        return crdt::HierarchicalKey( TaskKeys::LockKey( TaskKeys::TaskKey( id ) ) );
+    }
+
+    base::Buffer StoreExpiredLock( const std::string &id )
+    {
+        const auto stale = std::chrono::system_clock::now() - std::chrono::hours( 1 );
+        SGProcessing::TaskLock lock;
+        lock.set_task_id( TaskKeys::TaskKey( id ) );
+        lock.set_lock_timestamp(
+            std::chrono::duration_cast<std::chrono::milliseconds>( stale.time_since_epoch() ).count() );
+        base::Buffer data;
+        data.put( lock.SerializeAsString() );
+        EXPECT_TRUE( db_->Put( LockKey( id ), data, { topic_ } ).has_value() );
+        return data;
+    }
+
     std::shared_ptr<TaskQueueImpl> queue_;
     std::string                    topic_;
 };
@@ -348,4 +384,118 @@ TEST_F( TaskQueueImplTest, ListTaskKeysSkipsEmptyEntries )
     auto keys = queue_->ListTaskKeys();
     ASSERT_EQ( keys.size(), 1u );
     EXPECT_EQ( keys[0], "task_valid" );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskSkipsTaskWhoseResultAlreadyExists )
+{
+    const std::string id = "task_resulted_elsewhere";
+    Enqueue( id );
+    StoreResultRecord( id );
+
+    EXPECT_FALSE( queue_->GrabTask().has_value() );
+    EXPECT_FALSE( db_->Get( LockKey( id ) ).has_value() );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskExpiredLockPathSkipsTaskWhoseResultAlreadyExists )
+{
+    const std::string id = "task_resulted_while_locked";
+    Enqueue( id );
+    const auto expired = StoreExpiredLock( id );
+    StoreResultRecord( id );
+
+    EXPECT_FALSE( queue_->GrabTask().has_value() );
+    const auto lock = db_->Get( LockKey( id ) );
+    ASSERT_TRUE( lock.has_value() );
+    EXPECT_EQ( lock.value(), expired );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskLeavesTaskUnlockedUntilPayableCheckIsReplaced )
+{
+    const std::string id = "task_not_payable";
+    Enqueue( id, "escrow/pending" );
+    queue_->SetTaskPayableCheck( []( const SGProcessing::Task & ) { return false; } );
+
+    EXPECT_FALSE( queue_->GrabTask().has_value() );
+    EXPECT_FALSE( db_->Get( LockKey( id ) ).has_value() );
+    ASSERT_TRUE( queue_->GetTask( id ).has_value() );
+
+    queue_->SetTaskPayableCheck(
+        []( const SGProcessing::Task &task ) { return task.escrow_path() == "escrow/pending"; } );
+    auto grabbed = queue_->GrabTask();
+    ASSERT_TRUE( grabbed.has_value() );
+    EXPECT_EQ( grabbed.value().first, id );
+    EXPECT_EQ( grabbed.value().second.ipfs_block_id(), id );
+    EXPECT_EQ( grabbed.value().second.escrow_path(), "escrow/pending" );
+    EXPECT_TRUE( db_->Get( LockKey( id ) ).has_value() );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskExpiredLockPathSkipsTaskThatIsNotPayableHere )
+{
+    const std::string id = "task_locked_not_payable";
+    Enqueue( id );
+    const auto expired = StoreExpiredLock( id );
+    queue_->SetTaskPayableCheck( []( const SGProcessing::Task & ) { return false; } );
+
+    EXPECT_FALSE( queue_->GrabTask().has_value() );
+    const auto lock = db_->Get( LockKey( id ) );
+    ASSERT_TRUE( lock.has_value() );
+    EXPECT_EQ( lock.value(), expired );
+
+    queue_->SetTaskPayableCheck( []( const SGProcessing::Task & ) { return true; } );
+    auto grabbed = queue_->GrabTask();
+    ASSERT_TRUE( grabbed.has_value() );
+    EXPECT_EQ( grabbed.value().first, id );
+    const auto renewed = db_->Get( LockKey( id ) );
+    ASSERT_TRUE( renewed.has_value() );
+    EXPECT_FALSE( renewed.value() == expired );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskSkippedTaskDoesNotStopScan )
+{
+    const std::string blocked = "task_a_blocked";
+    const std::string good    = "task_b_good";
+    Enqueue( blocked );
+    Enqueue( good );
+    std::vector<std::string> checked;
+    queue_->SetTaskPayableCheck(
+        [&]( const SGProcessing::Task &task )
+        {
+            checked.push_back( task.ipfs_block_id() );
+            return task.ipfs_block_id() == good;
+        } );
+
+    auto grabbed = queue_->GrabTask();
+    ASSERT_TRUE( grabbed.has_value() );
+    EXPECT_EQ( grabbed.value().first, good );
+    EXPECT_EQ( checked, ( std::vector<std::string>{ blocked, good } ) );
+    EXPECT_FALSE( db_->Get( LockKey( blocked ) ).has_value() );
+    EXPECT_TRUE( db_->Get( LockKey( good ) ).has_value() );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskMissingTaskRecordDoesNotStopScan )
+{
+    const std::string missing = "task_a_missing";
+    const std::string good    = "task_b_good";
+    base::Buffer      data;
+    data.put( missing );
+    ASSERT_TRUE( db_->Put( crdt::HierarchicalKey( TaskKeys::ClaimableTaskKey( missing ) ), data, { topic_ } )
+                     .has_value() );
+    Enqueue( good );
+    ASSERT_FALSE( queue_->GetTask( missing ).has_value() );
+
+    auto grabbed = queue_->GrabTask();
+    ASSERT_TRUE( grabbed.has_value() );
+    EXPECT_EQ( grabbed.value().first, good );
+    EXPECT_FALSE( db_->Get( LockKey( missing ) ).has_value() );
+}
+
+TEST_F( TaskQueueImplTest, GrabTaskWithoutPayableCheckGrabsTask )
+{
+    const std::string id = "task_no_payable_check";
+    Enqueue( id );
+
+    auto grabbed = queue_->GrabTask();
+    ASSERT_TRUE( grabbed.has_value() );
+    EXPECT_EQ( grabbed.value().first, id );
+    EXPECT_EQ( grabbed.value().second.ipfs_block_id(), id );
 }

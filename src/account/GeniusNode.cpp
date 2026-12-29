@@ -1258,6 +1258,7 @@ namespace sgns
                     // The replacement is now a complete account/manager pair.  This
                     // is the sole publication point for a switching generation.
                     account_service_switching_ = false;
+                    RefreshTaskPayableCheck();
                 }
                 auto manager = transaction_manager_;
 
@@ -2476,6 +2477,22 @@ namespace sgns
         return ret;
     }
 
+    void GeniusNode::RefreshTaskPayableCheck()
+    {
+        if ( !task_queue_ )
+        {
+            return;
+        }
+
+        // Node destruction joins the processing thread, so its predicate must never own the node.
+        task_queue_->SetTaskPayableCheck(
+            [weak_manager = std::weak_ptr<TransactionManager>( transaction_manager_ )]( const SGProcessing::Task &task )
+            {
+                auto manager = weak_manager.lock();
+                return manager && manager->IsEscrowPayable( task.escrow_path() );
+            } );
+    }
+
     bool GeniusNode::InitProcessingModules()
     {
         bool ret = true;
@@ -2495,7 +2512,8 @@ namespace sgns
             return false;
         }
 
-        task_queue_      = processing::TaskQueueImpl::New( tx_globaldb_, ScopedProcessingChannel(), private_network_id_ );
+        task_queue_ = processing::TaskQueueImpl::New( tx_globaldb_, ScopedProcessingChannel(), private_network_id_ );
+        RefreshTaskPayableCheck();
         // Thread the private-network key into the per-subtask processing host so it gets
         // the same Noise-only + pnet enforcement as the gossip host (D-11). Public nodes
         // keep the defaulted argument and today's construction semantics.

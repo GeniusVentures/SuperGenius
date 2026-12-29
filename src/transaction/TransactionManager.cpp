@@ -1303,6 +1303,53 @@ namespace sgns
         return outputs;
     }
 
+    bool TransactionManager::IsEscrowPayable( const std::string &escrow_path ) const
+    {
+        if ( stopped_.load() || escrow_path.empty() )
+        {
+            return false;
+        }
+
+        try
+        {
+            auto transaction = FetchTransaction( *globaldb_m, escrow_path );
+            if ( !transaction )
+            {
+                m_logger->debug( "Escrow unavailable at {}", escrow_path );
+                return false;
+            }
+            const auto escrow = std::dynamic_pointer_cast<EscrowTransaction>( transaction.value() );
+            if ( !escrow )
+            {
+                m_logger->debug( "Transaction at {} is not an escrow", escrow_path );
+                return false;
+            }
+
+            const auto txid = escrow->GetHash();
+            if ( txid.size() != 2 * base::Hash256::size() )
+            {
+                return false;
+            }
+            const auto hash = base::Hash256::fromHex( txid );
+            if ( !hash || !account_m->GetUTXOManager().GetUnconsumedUTXO( hash.value(), 0 ) )
+            {
+                m_logger->debug( "Escrow output zero unavailable at {}", escrow_path );
+                return false;
+            }
+            if ( !GetTransactionByHash( hash.value().toReadableString() ) )
+            {
+                m_logger->debug( "Missing producer transaction for escrow {}", txid );
+                return false;
+            }
+            return true;
+        }
+        catch ( const std::exception &e )
+        {
+            m_logger->debug( "Cannot read escrow at {}: {}", escrow_path, e.what() );
+            return false;
+        }
+    }
+
     outcome::result<std::string> TransactionManager::PayEscrow(
         const std::string                       &escrow_path,
         const SGProcessing::TaskResult          &task_result,
