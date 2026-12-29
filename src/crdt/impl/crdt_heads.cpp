@@ -317,11 +317,9 @@ namespace sgns::crdt
 
             std::string rel = full.substr( strNamespace.size() + 1 );
 
-            // Splitting at the FIRST separator read a multi-segment topic as
-            // its leading segment and the rest as an unparseable CID, so every
-            // head of such a topic was dropped on reopen: the store then
-            // restarted heights at 1 and the next write lost the priority
-            // comparison against its own persisted value.
+            // A topic dropped here leaves the reopened store without its
+            // heads: the next write is assigned priority 1 and loses to the
+            // value already persisted.
             auto sepPos = rel.rfind( '/' );
             if ( sepPos == std::string::npos )
             {

@@ -58,6 +58,9 @@ namespace sgns::crdt
 
         /** Get full path to CID key.
          *   Path format: /namespace/topic/cid
+         *   The topic may itself contain '/'; a CID string never does, so the
+         *   final separator is the only topic/cid boundary (PrimeCache relies
+         *   on this to read a persisted head back).
          * @param topic Topic namespace.
          * @param aCid Content identifier.
          * @return full path to CID key as HierarchicalKey or outcome::failure on error
