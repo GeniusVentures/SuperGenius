@@ -303,7 +303,9 @@ namespace sgns::crdt
         size_t loadedCount = 0;
         for ( const auto &bufferKeyAndValue : queryResult.value() )
         {
-            // full key is "/<namespace>/<topic>/<cid>"
+            // full key is "<namespace>/<topic>/<cid>". The topic may itself
+            // contain '/' ("gcs/membership/replication"); a CID string never
+            // does, so only the LAST separator bounds it.
             auto        keyView = bufferKeyAndValue.first.toString();
             std::string full( keyView.data(), keyView.size() );
 
@@ -315,7 +317,10 @@ namespace sgns::crdt
 
             std::string rel = full.substr( strNamespace.size() + 1 );
 
-            auto sepPos = rel.find( '/' );
+            // A topic dropped here leaves the reopened store without its
+            // heads: the next write is assigned priority 1 and loses to the
+            // value already persisted.
+            auto sepPos = rel.rfind( '/' );
             if ( sepPos == std::string::npos )
             {
                 logger_->warn( "PrimeCache: malformed key '{}'", rel );
