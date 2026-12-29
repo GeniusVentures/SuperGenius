@@ -6,14 +6,13 @@
  * Proves the two Wave-0 CRDT read chains the eligibility evaluator needs:
  * the per-key priority read (17-04 spend-recency window) and the
  * elements-AND-tombstones delta-key enumeration (17-05 multi-element block
- * gate). Both exposures are read-only passthroughs; nothing here writes
+ * gate). Both exposures are read-only passthroughs; their tests write no
  * CRDT state except the seeding Puts/Remove on a real topic (an empty-topics
  * Put creates no destinations -- Phase-16 lesson).
  *
- * The restart cases extend the same store with a shutdown/reopen cycle: the
- * key priority and head height must survive the reopen on every topic, and a
- * write issued after the reopen must land above the value persisted before
- * the shutdown.
+ * The restart cases shut the same store down and reopen it: the key priority
+ * and head height must survive the reopen on every topic, so the next write
+ * gets the next height instead of restarting at 1.
  */
 
 #include <gtest/gtest.h>
@@ -76,8 +75,9 @@ class CrdtPriorityDeltaKeysTest : public ::testing::Test
 {
 public:
     /// Single real-store node (globaldb_erase_test.cpp EraseNodeCollection
-    /// wiring): fresh per-test temp dir, full GlobalDB::New stack with the
-    /// scheduler on the pubsub context, Start(), ShutdownNow teardown.
+    /// wiring): per-test directory -- wiped on first use, reopened as-is by
+    /// the restart cases -- full GlobalDB::New stack with the scheduler on
+    /// the pubsub context, Start(), ShutdownNow teardown.
     class SingleNodeCollection
     {
     public:
@@ -135,6 +135,7 @@ public:
                                                            generator );
             if ( globaldb_ret.has_error() )
             {
+                ADD_FAILURE() << "GlobalDB::New failed for " << basePath;
                 return;
             }
             auto db = std::move( globaldb_ret.value() );
@@ -192,11 +193,12 @@ public:
         loggerDataStore->set_level( spdlog::level::off );
     }
 
-    /// Brings up one real-store node listening on the shared topic and
-    /// returns it; every test starts from this identical posture. The
-    /// collection is non-copyable (real pubsub/db handles), so it is returned
-    /// via unique_ptr exactly like the erase-test analog.
-    std::unique_ptr<SingleNodeCollection> MakeStartedNode( const std::string &dbName )
+    /// Brings up one real-store node listening on @p topic and returns it;
+    /// every test starts from this identical posture. The collection is
+    /// non-copyable (real pubsub/db handles), so it is returned via
+    /// unique_ptr exactly like the erase-test analog.
+    std::unique_ptr<SingleNodeCollection> MakeStartedNode( const std::string &dbName,
+                                                           const std::string &topic = kTopic )
     {
         auto nodes = std::make_unique<SingleNodeCollection>();
         nodes->addNode( dbName );
@@ -205,7 +207,7 @@ public:
         {
             return nodes;
         }
-        AttachTopic( *nodes->getNodes().front().db, kTopic );
+        AttachTopic( *nodes->getNodes().front().db, topic );
         return nodes;
     }
 
@@ -225,10 +227,6 @@ public:
         nodes->stopAll();
         nodes->addNode( dbName, /*freshPath=*/false );
         ASSERT_EQ( nodes->getNodes().size(), 1 );
-        if ( nodes->getNodes().empty() )
-        {
-            return;
-        }
         AttachTopic( *nodes->getNodes().front().db, topic );
     }
 
@@ -243,7 +241,8 @@ public:
         return db.Put( sgns::crdt::HierarchicalKey( key ), buffer, { topic } );
     }
 
-    /// Reads @p key into @p out, failing the test when the read errors.
+    /// Reads @p key into @p out; a failed read is fatal HERE only, so call it
+    /// under ASSERT_NO_FATAL_FAILURE to stop the caller as well.
     static void ReadValue( sgns::crdt::GlobalDB &db, const std::string &key, std::string &out )
     {
         auto value = db.Get( sgns::crdt::HierarchicalKey( key ) );
@@ -257,6 +256,48 @@ public:
     {
         auto height = db.GetCRDTHeadHeight( cid, topic );
         return height.has_value() ? height.value() : 0u;
+    }
+
+    /// Writes @p key on @p topic, shuts the store down, reopens it on the same
+    /// path, and requires the persisted head and its height back and the next
+    /// write at the next priority.
+    ///
+    /// The value check alone does not pin the reload: a reopened store that
+    /// lost the topic's heads writes at priority 1, which merely TIES a value
+    /// persisted at the first-write priority and is stored by the tie-break.
+    /// The head and priority checks are the signal; the data-loss symptom is
+    /// pinned by RepeatedReopenCyclesKeepAdvancingPriorityOnNestedTopic.
+    void AssertOverwriteAfterReopen( const std::string &dbName, const std::string &topic )
+    {
+        const std::string key   = "/priority/restart/overwrite/key";
+        auto              nodes = MakeStartedNode( dbName, topic );
+        ASSERT_EQ( nodes->getNodes().size(), 1 );
+        auto &db = *nodes->getNodes().front().db;
+
+        auto first_cid = PutValue( db, key, "before-restart", topic );
+        ASSERT_TRUE( first_cid.has_value() );
+        const auto priority_before = db.GetKeyPriority( key );
+        ASSERT_TRUE( priority_before.has_value() );
+        EXPECT_EQ( priority_before.value(), kFirstWritePriority );
+
+        ReopenStartedNode( nodes, dbName, topic );
+        ASSERT_EQ( nodes->getNodes().size(), 1 );
+        auto &reopened = *nodes->getNodes().front().db;
+
+        EXPECT_EQ( HeadHeight( reopened, first_cid.value(), topic ), priority_before.value() )
+            << "persisted head not restored for topic '" << topic << "'";
+
+        auto second_cid = PutValue( reopened, key, "after-restart", topic );
+        ASSERT_TRUE( second_cid.has_value() );
+
+        std::string stored;
+        ASSERT_NO_FATAL_FAILURE( ReadValue( reopened, key, stored ) );
+        EXPECT_EQ( stored, "after-restart" );
+        const auto priority_after = reopened.GetKeyPriority( key );
+        ASSERT_TRUE( priority_after.has_value() );
+        EXPECT_EQ( priority_after.value(), priority_before.value() + kPriorityStepPerWrite )
+            << "overwrite after the restart did not outrank the persisted value";
+        EXPECT_EQ( HeadHeight( reopened, second_cid.value(), topic ), priority_after.value() );
     }
 
     static constexpr char kTopic[] = "priority_delta_keys_topic";
@@ -373,82 +414,20 @@ TEST_F( CrdtPriorityDeltaKeysTest, DeltaKeysFailClosedOnUnknownCid )
 }
 
 /**
- * @brief Restart control on a single-segment topic: the persisted head and
- *        its height come back from storage, so an overwrite issued after
- *        reopening the same store lands with the next priority.
+ * @brief Restart control on a single-segment topic.
  */
 TEST_F( CrdtPriorityDeltaKeysTest, OverwriteAfterReopenAdvancesPriorityOnSingleSegmentTopic )
 {
-    const std::string dbName = "crdt_restart_single_segment";
-    const std::string key    = "/priority/restart/single/key";
-    auto              nodes  = MakeStartedNode( dbName );
-    ASSERT_EQ( nodes->getNodes().size(), 1 );
-    auto &db = *nodes->getNodes().front().db;
-
-    auto first_cid = PutValue( db, key, "before-restart", kTopic );
-    ASSERT_TRUE( first_cid.has_value() );
-    const auto priority_before = db.GetKeyPriority( key );
-    ASSERT_TRUE( priority_before.has_value() );
-    EXPECT_EQ( priority_before.value(), kFirstWritePriority );
-
-    ReopenStartedNode( nodes, dbName, kTopic );
-    ASSERT_EQ( nodes->getNodes().size(), 1 );
-    auto &reopened = *nodes->getNodes().front().db;
-
-    EXPECT_EQ( HeadHeight( reopened, first_cid.value(), kTopic ), priority_before.value() )
-        << "persisted head not restored for topic '" << kTopic << "'";
-
-    auto second_cid = PutValue( reopened, key, "after-restart", kTopic );
-    ASSERT_TRUE( second_cid.has_value() );
-
-    std::string stored;
-    ReadValue( reopened, key, stored );
-    EXPECT_EQ( stored, "after-restart" );
-    const auto priority_after = reopened.GetKeyPriority( key );
-    ASSERT_TRUE( priority_after.has_value() );
-    EXPECT_EQ( priority_after.value(), priority_before.value() + kPriorityStepPerWrite );
-    EXPECT_EQ( HeadHeight( reopened, second_cid.value(), kTopic ), priority_after.value() );
+    AssertOverwriteAfterReopen( "crdt_restart_single_segment", kTopic );
 }
 
 /**
  * @brief Regression: the same restart sequence on a topic whose name spans
- *        several segments. The write issued after the reopen must land and
- *        outrank the value persisted before the shutdown, exactly as it does
- *        on a single-segment topic.
+ *        several segments must behave exactly as on a single-segment topic.
  */
 TEST_F( CrdtPriorityDeltaKeysTest, OverwriteAfterReopenAdvancesPriorityOnNestedTopic )
 {
-    const std::string dbName = "crdt_restart_nested";
-    const std::string key    = "/priority/restart/nested/key";
-    auto              nodes  = MakeStartedNode( dbName );
-    ASSERT_EQ( nodes->getNodes().size(), 1 );
-    auto &db = *nodes->getNodes().front().db;
-    AttachTopic( db, kNestedTopic );
-
-    auto first_cid = PutValue( db, key, "before-restart", kNestedTopic );
-    ASSERT_TRUE( first_cid.has_value() );
-    const auto priority_before = db.GetKeyPriority( key );
-    ASSERT_TRUE( priority_before.has_value() );
-    EXPECT_EQ( priority_before.value(), kFirstWritePriority );
-
-    ReopenStartedNode( nodes, dbName, kNestedTopic );
-    ASSERT_EQ( nodes->getNodes().size(), 1 );
-    auto &reopened = *nodes->getNodes().front().db;
-
-    EXPECT_EQ( HeadHeight( reopened, first_cid.value(), kNestedTopic ), priority_before.value() )
-        << "persisted head not restored for topic '" << kNestedTopic << "'";
-
-    auto second_cid = PutValue( reopened, key, "after-restart", kNestedTopic );
-    ASSERT_TRUE( second_cid.has_value() );
-
-    std::string stored;
-    ReadValue( reopened, key, stored );
-    EXPECT_EQ( stored, "after-restart" ) << "overwrite after the restart did not land";
-    const auto priority_after = reopened.GetKeyPriority( key );
-    ASSERT_TRUE( priority_after.has_value() );
-    EXPECT_EQ( priority_after.value(), priority_before.value() + kPriorityStepPerWrite )
-        << "overwrite after the restart did not outrank the persisted value";
-    EXPECT_EQ( HeadHeight( reopened, second_cid.value(), kNestedTopic ), priority_after.value() );
+    AssertOverwriteAfterReopen( "crdt_restart_nested", kNestedTopic );
 }
 
 /**
@@ -458,10 +437,9 @@ TEST_F( CrdtPriorityDeltaKeysTest, OverwriteAfterReopenAdvancesPriorityOnNestedT
  */
 TEST_F( CrdtPriorityDeltaKeysTest, SameSessionOverwriteAdvancesPriorityOnNestedTopic )
 {
-    auto nodes = MakeStartedNode( "crdt_restart_nested_control" );
+    auto nodes = MakeStartedNode( "crdt_restart_nested_control", kNestedTopic );
     ASSERT_EQ( nodes->getNodes().size(), 1 );
     auto &db = *nodes->getNodes().front().db;
-    AttachTopic( db, kNestedTopic );
 
     const std::string key = "/priority/restart/nested/control";
 
@@ -470,7 +448,7 @@ TEST_F( CrdtPriorityDeltaKeysTest, SameSessionOverwriteAdvancesPriorityOnNestedT
     ASSERT_TRUE( second_cid.has_value() );
 
     std::string stored;
-    ReadValue( db, key, stored );
+    ASSERT_NO_FATAL_FAILURE( ReadValue( db, key, stored ) );
     EXPECT_EQ( stored, "second" );
     const auto priority = db.GetKeyPriority( key );
     ASSERT_TRUE( priority.has_value() );
@@ -482,22 +460,24 @@ TEST_F( CrdtPriorityDeltaKeysTest, SameSessionOverwriteAdvancesPriorityOnNestedT
  * @brief Repeated restart-and-mutate cycles on a nested topic with
  *        nontrivial DAG heights elsewhere in the store: every reopen
  *        preserves the last value and priority, and the next write lands.
+ *        This is the case that reproduces the data-loss symptom.
  */
 TEST_F( CrdtPriorityDeltaKeysTest, RepeatedReopenCyclesKeepAdvancingPriorityOnNestedTopic )
 {
     const std::string dbName = "crdt_restart_cycles";
     const std::string key    = "/priority/restart/cycles/key";
-    auto              nodes  = MakeStartedNode( dbName );
+    auto              nodes  = MakeStartedNode( dbName, kNestedTopic );
     ASSERT_EQ( nodes->getNodes().size(), 1 );
-    auto *db = nodes->getNodes().front().db.get();
-    AttachTopic( *db, kNestedTopic );
+    // Resolved on every use: each reopen destroys the node a saved reference
+    // or pointer would still designate.
+    const auto db = [&nodes]() -> sgns::crdt::GlobalDB & { return *nodes->getNodes().front().db; };
 
     // Two writes in the first session put the stored priority above the
     // first-write priority, so a reopened store that forgot its heads cannot
     // merely tie it.
-    ASSERT_TRUE( PutValue( *db, key, "initial", kNestedTopic ).has_value() );
-    ASSERT_TRUE( PutValue( *db, key, "session-one", kNestedTopic ).has_value() );
-    const auto initial_priority = db->GetKeyPriority( key );
+    ASSERT_TRUE( PutValue( db(), key, "initial", kNestedTopic ).has_value() );
+    ASSERT_TRUE( PutValue( db(), key, "session-one", kNestedTopic ).has_value() );
+    const auto initial_priority = db().GetKeyPriority( key );
     ASSERT_TRUE( initial_priority.has_value() );
     EXPECT_EQ( initial_priority.value(), kFirstWritePriority + kPriorityStepPerWrite );
 
@@ -512,37 +492,32 @@ TEST_F( CrdtPriorityDeltaKeysTest, RepeatedReopenCyclesKeepAdvancingPriorityOnNe
         {
             const std::string sibling_key = "/priority/restart/cycles/sibling/" + std::to_string( cycle ) + "/" +
                                             std::to_string( write );
-            ASSERT_TRUE( PutValue( *db, sibling_key, "sibling", kTopic ).has_value() );
+            ASSERT_TRUE( PutValue( db(), sibling_key, "sibling", kTopic ).has_value() );
         }
 
         ReopenStartedNode( nodes, dbName, kNestedTopic );
         ASSERT_EQ( nodes->getNodes().size(), 1 );
-        if ( nodes->getNodes().empty() )
-        {
-            return;
-        }
-        db = nodes->getNodes().front().db.get();
-        AttachTopic( *db, kTopic );
+        AttachTopic( db(), kTopic );
 
         std::string stored;
-        ReadValue( *db, key, stored );
+        ASSERT_NO_FATAL_FAILURE( ReadValue( db(), key, stored ) );
         EXPECT_EQ( stored, expected_value ) << "value did not survive the restart";
-        const auto persisted_priority = db->GetKeyPriority( key );
+        const auto persisted_priority = db().GetKeyPriority( key );
         ASSERT_TRUE( persisted_priority.has_value() );
         EXPECT_EQ( persisted_priority.value(), expected_priority ) << "priority did not survive the restart";
 
         const std::string next_value = "cycle-" + std::to_string( cycle );
-        auto              next_cid   = PutValue( *db, key, next_value, kNestedTopic );
+        auto              next_cid   = PutValue( db(), key, next_value, kNestedTopic );
         ASSERT_TRUE( next_cid.has_value() );
 
-        ReadValue( *db, key, stored );
+        ASSERT_NO_FATAL_FAILURE( ReadValue( db(), key, stored ) );
         EXPECT_EQ( stored, next_value ) << "overwrite after the restart did not land";
         expected_priority        += kPriorityStepPerWrite;
-        const auto next_priority  = db->GetKeyPriority( key );
+        const auto next_priority  = db().GetKeyPriority( key );
         ASSERT_TRUE( next_priority.has_value() );
         EXPECT_EQ( next_priority.value(), expected_priority )
             << "overwrite after the restart did not outrank the persisted value";
-        EXPECT_EQ( HeadHeight( *db, next_cid.value(), kNestedTopic ), expected_priority );
+        EXPECT_EQ( HeadHeight( db(), next_cid.value(), kNestedTopic ), expected_priority );
 
         expected_value = next_value;
     }
