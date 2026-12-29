@@ -22,6 +22,7 @@
 #include <system_error>
 #include <vector>
 #include "crdt/proto/bcast.pb.h"
+#include "crdt_custom_broadcaster.hpp"
 #include "crdt_mirror_broadcaster.hpp"
 #include "crdt_custom_dagsyncer.hpp"
 #include "testutil/remove_all.hpp"
@@ -54,6 +55,137 @@ namespace sgns::crdt
             return ImmutableValueHash( first ) < ImmutableValueHash( second ) ? first : second;
         }
     } // namespace
+
+    class CrdtRootQueueTest : public ::testing::Test
+    {
+    protected:
+        class ClosingBroadcaster : public CustomBroadcaster
+        {
+        public:
+            void CancelWait() override
+            {
+                // StopWorkerLoops clears the intake flag before cancelling the wait.
+                cancelled.set_value();
+            }
+
+            std::promise<void> cancelled;
+        };
+
+        class BlockingDagSyncer : public CustomDagSyncer
+        {
+        public:
+            using CustomDagSyncer::CustomDagSyncer;
+
+            outcome::result<bool> HasBlock( const CID &cid ) const override
+            {
+                if ( ++calls == 1 )
+                {
+                    entered.set_value();
+                    EXPECT_EQ( cancelled.wait_for( std::chrono::seconds( 5 ) ), std::future_status::ready );
+                }
+                return CustomDagSyncer::HasBlock( cid );
+            }
+
+            mutable std::atomic<size_t> calls{ 0 };
+            mutable std::promise<void>  entered;
+            std::future<void>           cancelled;
+        };
+
+        void SetUp() override
+        {
+            const std::string path = "supergenius_crdt_root_queue_test";
+            test::removeAllWithRetry( path );
+            rocksdb::Options options;
+            options.create_if_missing = true;
+            auto db                   = rocksdb::create( path, options );
+            ASSERT_TRUE( db.has_value() );
+
+            broadcaster_       = std::make_shared<ClosingBroadcaster>();
+            syncer_            = std::make_shared<BlockingDagSyncer>( std::make_shared<InMemoryDatastore>() );
+            syncer_->cancelled = broadcaster_->cancelled.get_future();
+
+            // Leave the DAG worker stopped so tests control exactly when a root leaves the queue.
+            datastore_.reset( new CrdtDatastore( db.value(),
+                                                 HierarchicalKey( "/namespace" ),
+                                                 syncer_,
+                                                 broadcaster_,
+                                                 CrdtOptions::DefaultOptions() ) );
+        }
+
+        void TearDown() override
+        {
+            if ( datastore_ )
+            {
+                datastore_->Close();
+            }
+        }
+
+        static CID RootCID( uint32_t index )
+        {
+            std::vector<uint8_t> digest( 32, 0 );
+            for ( size_t i = 0; i < sizeof( index ); ++i )
+            {
+                digest[i] = static_cast<uint8_t>( index >> ( 8 * i ) );
+            }
+            return CID( CID::Version::V1,
+                        CID::Multicodec::SHA2_256,
+                        Multihash::create( HashType::sha256, digest ).value() );
+        }
+
+        bool EnqueueRootCIDForTest( const CID &cid )
+        {
+            return datastore_->EnqueueRootCID( cid );
+        }
+
+        bool SeedNextExternalRootForTest()
+        {
+            return datastore_->SeedNextExternalRoot();
+        }
+
+        std::shared_ptr<ClosingBroadcaster> broadcaster_;
+        std::shared_ptr<BlockingDagSyncer>  syncer_;
+        std::shared_ptr<CrdtDatastore>      datastore_;
+    };
+
+    TEST_F( CrdtRootQueueTest, CloseStopsCurrentBroadcast )
+    {
+        pb::CRDTBroadcast announcement;
+        for ( uint32_t i = 0; i < 1024; ++i )
+        {
+            announcement.add_heads()->set_cid( RootCID( i ).toString().value() );
+        }
+        Buffer encoded;
+        encoded.put( announcement.SerializeAsString() );
+        ASSERT_TRUE( broadcaster_->Broadcast( encoded, "topic" ).has_value() );
+        auto entered = syncer_->entered.get_future();
+        datastore_->StartCIDProcessing();
+        ASSERT_EQ( entered.wait_for( std::chrono::seconds( 5 ) ), std::future_status::ready );
+
+        datastore_->Close();
+        EXPECT_EQ( syncer_->calls.load(), 1u );
+    }
+
+    TEST_F( CrdtRootQueueTest, LargeRootBacklogEnqueuesPromptly )
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 10 );
+        for ( uint32_t i = 0; i < 50000; ++i )
+        {
+            ASSERT_TRUE( EnqueueRootCIDForTest( RootCID( i ) ) );
+            ASSERT_LT( std::chrono::steady_clock::now(), deadline ) << "Enqueued " << i + 1 << " roots";
+        }
+    }
+
+    TEST_F( CrdtRootQueueTest, PendingRootCanBeEnqueuedAgainAfterFailedFetch )
+    {
+        const auto cid = RootCID( 1 );
+        ASSERT_TRUE( EnqueueRootCIDForTest( cid ) );
+        EXPECT_FALSE( EnqueueRootCIDForTest( cid ) );
+
+        // The empty DAG fails the fetch synchronously, clearing the active root.
+        ASSERT_TRUE( SeedNextExternalRootForTest() );
+        EXPECT_FALSE( datastore_->IsRootCIDPendingOrActive( cid ) );
+        EXPECT_TRUE( EnqueueRootCIDForTest( cid ) );
+    }
 
     class CrdtDatastoreTest : public ::testing::Test
     {
