@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <queue>
+#include <set>
 #include <unordered_set>
 #include <unordered_map>
 #include <map>
@@ -512,6 +513,7 @@ namespace sgns::crdt
         /// invariant (CID-suppression strictly below the retry base);
         /// everything else drives through the public seam.
         friend class GraphsyncDAGSyncerTest;
+        friend class CrdtRootQueueTest;
 
         struct RootCIDJob
         {
@@ -775,6 +777,7 @@ namespace sgns::crdt
         std::map<CID, std::set<std::pair<CID, std::string>>> pendingHeadsByRootCID_;
         std::mutex                                           pendingHeadsMutex_;
         std::queue<CID>                                      pendingRootQueue_;
+        std::set<CID>                                        pendingRootCIDs_;
         std::optional<CID>                                   activeRootCID_;
 
         // Recovery owns its own bounded frontier and never borrows root-job state.

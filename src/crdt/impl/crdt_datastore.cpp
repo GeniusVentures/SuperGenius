@@ -281,6 +281,7 @@ namespace sgns::crdt
 
         CID next = pendingRootQueue_.front();
         pendingRootQueue_.pop();
+        pendingRootCIDs_.erase( next );
         activeRootCID_ = next;
         lk.unlock();
 
@@ -1196,6 +1197,11 @@ namespace sgns::crdt
 
             for ( const auto &bCastHeadCID : decodeResult.value() )
             {
+                if ( !handleNextThreadRunning_ )
+                {
+                    return;
+                }
+
                 logger_->trace( "{}: Received CID {}", __func__, bCastHeadCID.toString().value() );
                 auto dagSyncerResult = dagSyncer_->HasBlock( bCastHeadCID );
                 if ( dagSyncerResult.has_failure() )
@@ -2933,17 +2939,7 @@ namespace sgns::crdt
             return true;
         }
 
-        auto queue_copy = pendingRootQueue_;
-        while ( !queue_copy.empty() )
-        {
-            if ( queue_copy.front() == cid )
-            {
-                return true;
-            }
-            queue_copy.pop();
-        }
-
-        return false;
+        return pendingRootCIDs_.count( cid ) != 0;
     }
 
     /// Test-only fetch-attempt counter (SC-3); declared in the header beside
@@ -2959,6 +2955,7 @@ namespace sgns::crdt
         }
 
         pendingRootQueue_.push( cid );
+        pendingRootCIDs_.insert( cid );
         auto it = pending_jobs_.find( cid );
         if ( it == pending_jobs_.end() || it->second != JobStatus::COMPLETED )
         {
