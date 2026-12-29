@@ -1,6 +1,7 @@
 
 #include <chrono>
-#include <set>
+#include <map>
+#include <optional>
 
 #include "base/logger.hpp"
 #include "processing/impl/TaskQueueImpl.hpp"
@@ -32,6 +33,12 @@ namespace sgns::processing
         processing_topic_( std::move( processing_topic ) ),
         network_scope_( std::move( private_network_id ) )
     {
+    }
+
+    void TaskQueueImpl::SetTaskPayableCheck( std::function<bool( const SGProcessing::Task & )> payableCheck )
+    {
+        std::lock_guard lock( payable_check_mutex_ );
+        payable_check_ = std::move( payableCheck );
     }
 
     outcome::result<void> TaskQueueImpl::EnqueueTask( const SGProcessing::Task                &task,
@@ -134,8 +141,38 @@ namespace sgns::processing
         BOOST_OUTCOME_TRY( auto queryClaimable,
                            db_->QueryKeyValues( TaskKeys::ClaimableListKey( network_scope_ ) ) );
 
+        std::function<bool( const SGProcessing::Task & )> payableCheck;
+        {
+            std::lock_guard lock( payable_check_mutex_ );
+            payableCheck = payable_check_;
+        }
+
+        auto tryLockTask = [this, &payableCheck]( const std::string &taskId,
+                                                  const std::string &taskKey ) -> std::optional<SGProcessing::Task>
+        {
+            if ( IsTaskCompleted( taskId ) )
+            {
+                return std::nullopt;
+            }
+            auto task = GetTask( taskId );
+            if ( !task )
+            {
+                return std::nullopt;
+            }
+            if ( payableCheck && !payableCheck( task.value() ) )
+            {
+                TaskQueueImplLogger()->debug( "GrabTask skipping task {} because it is not payable", taskId );
+                return std::nullopt;
+            }
+            if ( !LockTask( taskKey ) )
+            {
+                return std::nullopt;
+            }
+            return std::move( task.value() );
+        };
+
         TaskQueueImplLogger()->debug( "GrabTask scanning claimable list with {} candidates", queryClaimable.size() );
-        std::set<std::string> lockedTasks;
+        std::map<std::string, std::string> lockedTasks;
         for ( const auto &element : queryClaimable )
         {
             if ( element.second.size() == 0 )
@@ -155,33 +192,35 @@ namespace sgns::processing
             const auto taskKey = TaskKeys::TaskKey( network_scope_, taskId );
             if ( IsTaskLocked( taskKey ) )
             {
-                lockedTasks.insert( taskKey );
+                lockedTasks.emplace( taskKey, taskId );
                 continue;
             }
 
-            if ( !LockTask( taskKey ) )
+            auto task = tryLockTask( taskId, taskKey );
+            if ( !task )
             {
-                TaskQueueImplLogger()->debug( "Skipping task with ID: {} because lock acquisition failed", taskId );
                 continue;
             }
 
-            BOOST_OUTCOME_TRY( auto task, GetTask( taskId ) );
-            if ( !sgns::sgprocessing::ProcessingManager::IsProcessingValid( task.json_data() ) )
+            if ( !sgns::sgprocessing::ProcessingManager::IsProcessingValid( task->json_data() ) )
             {
                 TaskQueueImplLogger()->error( "Task with ID: {} has invalid processing data", taskId );
                 MarkTaskBad( taskId );
                 continue;
             }
-            return std::make_pair( taskId, task );
+            return std::make_pair( taskId, std::move( *task ) );
         }
 
-        for ( const auto &lockedTask : lockedTasks )
+        for ( const auto &[taskKey, taskId] : lockedTasks )
         {
-            SGProcessing::Task task;
-            if ( MoveExpiredTaskLock( lockedTask, task ) )
+            if ( !IsTaskLockExpired( taskKey ) )
             {
-                TaskQueueImplLogger()->debug( "Recovered expired-locked task with ID: {}", task.ipfs_block_id() );
-                return std::make_pair( task.ipfs_block_id(), task );
+                continue;
+            }
+            if ( auto task = tryLockTask( taskId, taskKey ) )
+            {
+                TaskQueueImplLogger()->debug( "Recovered expired-locked task with ID: {}", taskId );
+                return std::make_pair( taskId, std::move( *task ) );
             }
         }
 
@@ -268,7 +307,7 @@ namespace sgns::processing
         return true;
     }
 
-    bool TaskQueueImpl::MoveExpiredTaskLock( const std::string &taskKey, SGProcessing::Task &task )
+    bool TaskQueueImpl::IsTaskLockExpired( const std::string &taskKey )
     {
         const auto                        timestamp = std::chrono::system_clock::now();
         const sgns::crdt::HierarchicalKey lockKey( TaskKeys::LockKey( taskKey ) );
@@ -288,32 +327,7 @@ namespace sgns::processing
 
         const auto lockTimePoint = std::chrono::system_clock::time_point(
             std::chrono::milliseconds( lock.lock_timestamp() ) );
-        const auto expirationTime = lockTimePoint + LOCK_TIMEOUT;
-        if ( timestamp <= expirationTime )
-        {
-            TaskQueueImplLogger()->debug( "Lock for task key '{}' has not expired yet", taskKey );
-            return false;
-        }
-
-        auto taskData = db_->Get( sgns::crdt::HierarchicalKey( taskKey ) );
-        if ( taskData.has_failure() || !taskData.has_value() )
-        {
-            TaskQueueImplLogger()->error( "Failed to load expired-locked task '{}'", taskKey );
-            return false;
-        }
-
-        if ( !task.ParseFromArray( taskData.value().data(), taskData.value().size() ) )
-        {
-            TaskQueueImplLogger()->error( "Failed parsing expired-locked task '{}'", taskKey );
-            return false;
-        }
-
-        const bool lockMoved = LockTask( taskKey );
-        if ( lockMoved )
-        {
-            TaskQueueImplLogger()->debug( "Moved expired lock for task key '{}'", taskKey );
-        }
-        return lockMoved;
+        return timestamp > lockTimePoint + LOCK_TIMEOUT;
     }
 
     std::vector<std::string> TaskQueueImpl::ListTaskKeys()

@@ -7,6 +7,8 @@
 #ifndef TASK_QUEUE_IMPL_HPP
 #define TASK_QUEUE_IMPL_HPP
 
+#include <functional>
+#include <mutex>
 #include <unordered_set>
 #include <string>
 #include <utility>
@@ -60,6 +62,9 @@ namespace sgns::processing
         std::vector<std::string> ListTaskKeys() override;
         outcome::result<SGProcessing::TaskResult> GetTaskResult( const std::string &taskId ) override;
 
+        /// An empty predicate disables the local payout check.
+        void SetTaskPayableCheck( std::function<bool( const SGProcessing::Task & )> payableCheck );
+
     private:
         static constexpr auto LOCK_TIMEOUT = std::chrono::seconds( 10 );
         /**
@@ -87,14 +92,10 @@ namespace sgns::processing
          */
         bool LockTask( const std::string &taskKey );
 
-        /**
-         * @brief       Try to aquire lock for an expired task, if successful, loads the task data and returns true, otherwise returns false.
-         * @param[in]   taskKey The key of the task for which to acquire lock
-         * @param[in]   task The task object to load with data if lock is acquired
-         * @return      true if lock is acquired, false otherwise
-         */
+        bool IsTaskLockExpired( const std::string &taskKey );
 
-        bool MoveExpiredTaskLock( const std::string &taskKey, SGProcessing::Task &task );
+        std::mutex                                        payable_check_mutex_;
+        std::function<bool( const SGProcessing::Task & )> payable_check_;
         /// The CRDT database instance used for storing tasks and subtasks
         std::shared_ptr<sgns::crdt::GlobalDB> db_;
         /// The topic used by CRDT to share tasks and subtasks across the network

@@ -314,6 +314,9 @@ namespace sgns
                                                                             const std::string &job_id,
                                                                             std::string        network_scope = "" );
 
+        /// Whether the payout input at escrow output zero is locally available.
+        bool IsEscrowPayable( const std::string &escrow_path ) const;
+
         outcome::result<std::string> PayEscrow( const std::string                       &escrow_path,
                                                 const SGProcessing::TaskResult          &task_result,
                                                 std::shared_ptr<crdt::AtomicTransaction> crdt_transaction );
