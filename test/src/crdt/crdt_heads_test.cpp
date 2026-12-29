@@ -200,7 +200,9 @@ namespace sgns::crdt
         EXPECT_EQ( reopened.IsHead( cid2, nestedTopic ), true );
         EXPECT_OUTCOME_EQ( reopened.GetHeadHeight( cid2, nestedTopic ), height2 );
 
-        // The nested topic must reload whole, never as one of its prefixes.
+        // Whole, never as one of its prefixes. These two hold whether the
+        // head reloaded or was dropped, so they only guard against a reader
+        // that splits too early; the checks above pin the reload itself.
         EXPECT_EQ( reopened.IsHead( cid2, "nested" ), false );
         EXPECT_EQ( reopened.IsHead( cid2, "nested/restart" ), false );
 

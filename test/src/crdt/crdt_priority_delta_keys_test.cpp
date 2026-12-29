@@ -135,7 +135,7 @@ public:
                                                            generator );
             if ( globaldb_ret.has_error() )
             {
-                ADD_FAILURE() << "GlobalDB::New failed for " << basePath;
+                ADD_FAILURE() << "GlobalDB::New failed for " << basePath << ": " << globaldb_ret.error().message();
                 return;
             }
             auto db = std::move( globaldb_ret.value() );
@@ -315,8 +315,10 @@ public:
     /// Restart-and-mutate cycles the continuity regression walks.
     static constexpr int kRestartCycles = 3;
 
-    /// Sibling-topic writes per cycle, giving the store nontrivial DAG
-    /// heights outside the topic under test.
+    /// Sibling-topic writes per cycle. They put heads of both topic shapes in
+    /// one store, so every reopen reloads a mixed head table. (Heights are
+    /// per topic -- CreateDAGNode consults only the written topic's heads --
+    /// so these do not influence the topic under test.)
     static constexpr int kSiblingTopicWritesPerCycle = 2;
 };
 
@@ -457,8 +459,8 @@ TEST_F( CrdtPriorityDeltaKeysTest, SameSessionOverwriteAdvancesPriorityOnNestedT
 }
 
 /**
- * @brief Repeated restart-and-mutate cycles on a nested topic with
- *        nontrivial DAG heights elsewhere in the store: every reopen
+ * @brief Repeated restart-and-mutate cycles on a nested topic, with heads of
+ *        a second, single-segment topic in the same store: every reopen
  *        preserves the last value and priority, and the next write lands.
  *        This is the case that reproduces the data-loss symptom.
  */
@@ -487,7 +489,7 @@ TEST_F( CrdtPriorityDeltaKeysTest, RepeatedReopenCyclesKeepAdvancingPriorityOnNe
     {
         SCOPED_TRACE( "cycle " + std::to_string( cycle ) );
 
-        // Sibling-topic writes give the store heights outside the topic under test.
+        // Sibling-topic writes keep heads of both topic shapes in the store.
         for ( int write = 0; write < kSiblingTopicWritesPerCycle; ++write )
         {
             const std::string sibling_key = "/priority/restart/cycles/sibling/" + std::to_string( cycle ) + "/" +
