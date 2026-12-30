@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
+#include <unordered_map>
 #include <thread>
 #include <optional>
 #include <variant>
@@ -1253,12 +1254,15 @@ namespace sgns
         /// majority floor for the parsed genesis peer count in LoadSgnsConfig()).
         uint64_t trusted_peer_quorum_threshold_ = 0;
         /// Quorum threshold for BurnConfig updates; 0 = unset (defaulted the same way).
-        uint64_t                                 burn_config_quorum_threshold_ = 0;
-        std::vector<libp2p::peer::PeerInfo>      bootstrap_fullnode_infos_;
-        std::unordered_set<libp2p::peer::PeerId> bootstrap_fullnode_ids_;
-        std::vector<libp2p::peer::PeerInfo>      bootstrap_peer_infos_;
-        std::unordered_set<libp2p::peer::PeerId> bootstrap_peer_ids_;
-        uint16_t                                 pubsubport_; ///< Active PubSub TCP port.
+        uint64_t burn_config_quorum_threshold_ = 0;
+
+        struct BootstrapPeers
+        {
+            std::vector<libp2p::peer::PeerInfo>              infos;
+            std::unordered_map<libp2p::peer::PeerId, size_t> index;
+        };
+        BootstrapPeers bootstrap_dial_peers_;
+        uint16_t       pubsubport_; ///< Active PubSub TCP port.
         std::shared_ptr<sgns::trustedpeer::TrustStateStore>
             trust_state_store_; ///< Durable network-scoped trust authority.
         std::shared_ptr<sgns::account::TrustStartupController>
@@ -1436,22 +1440,8 @@ namespace sgns
          */
         NetworkSettings LoadNetworkConfig( uint16_t port_seed, NodeType node_type );
 
-        /**
-         * @brief A parsed bootstrap peer set: the PeerInfos to dial and their IDs for lookup.
-         */
-        struct BootstrapPeers
-        {
-            std::vector<libp2p::peer::PeerInfo>      infos; ///< Successfully parsed peers, in input order.
-            std::unordered_set<libp2p::peer::PeerId> ids;   ///< The same peers' IDs, for membership tests.
-        };
-
-        /**
-         * @brief Resolves multiaddr strings into the peer set used for reconnection tracking.
-         * @param[in] addresses Multiaddr strings to parse; unparseable entries are warned and skipped.
-         * @param[in] kind Role word used in log messages ("fullnode" or "peer").
-         * @return The parsed peers; empty when @p addresses is empty or nothing parsed.
-         */
-        BootstrapPeers ParseBootstrapPeers( const std::vector<std::string> &addresses, std::string_view kind ) const;
+        /// Collect distinct addresses per peer in configuration order, fullnodes first.
+        BootstrapPeers ParseBootstrapPeers() const;
 
         /**
          * @brief Derives @c base58key_, then creates and starts PubSub on @ref pubsubport_.
@@ -1654,6 +1644,8 @@ namespace sgns
          * @brief Connect to a peer on the PubSub I/O thread, retrying transient failures.
          */
         void ConnectPeer( std::string peer, libp2p::peer::PeerInfo peer_info, unsigned attempt );
+
+        void OnBootstrapConnected( const libp2p::peer::PeerInfo &peer );
 
         /**
          * @brief Subscribe to libp2p disconnect events for bootstrap fullnodes

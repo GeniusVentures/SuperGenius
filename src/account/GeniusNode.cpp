@@ -2130,24 +2130,32 @@ namespace sgns
         return settings;
     }
 
-    GeniusNode::BootstrapPeers GeniusNode::ParseBootstrapPeers( const std::vector<std::string> &addresses,
-                                                                std::string_view                kind ) const
+    GeniusNode::BootstrapPeers GeniusNode::ParseBootstrapPeers() const
     {
         BootstrapPeers parsed;
-        for ( const auto &addr : addresses )
+        for ( const auto *addresses : { &bootstrap_fullnodes_, &bootstrap_peers_ } )
         {
-            auto peer_info = ParsePeerInfoFromString( addr );
-            if ( !peer_info )
+            for ( const auto &addr : *addresses )
             {
-                node_logger_->warn( "Failed to parse bootstrap {} multiaddr: {}", kind, addr );
-                continue;
+                auto peer = ParsePeerInfoFromString( addr );
+                if ( !peer )
+                {
+                    node_logger_->warn( "Failed to parse bootstrap multiaddr: {}", addr );
+                    continue;
+                }
+                auto [it, inserted] = parsed.index.try_emplace( peer->id, parsed.infos.size() );
+                if ( inserted )
+                {
+                    parsed.infos.push_back( std::move( *peer ) );
+                    continue;
+                }
+                auto &known   = parsed.infos[it->second].addresses;
+                auto &address = peer->addresses.front();
+                if ( std::find( known.begin(), known.end(), address ) == known.end() )
+                {
+                    known.push_back( std::move( address ) );
+                }
             }
-            parsed.infos.push_back( peer_info.value() );
-            parsed.ids.insert( peer_info->id );
-        }
-        if ( !parsed.infos.empty() )
-        {
-            node_logger_->info( "Parsed {} bootstrap {}(s) for reconnection tracking", parsed.infos.size(), kind );
         }
         return parsed;
     }
@@ -2309,13 +2317,7 @@ namespace sgns
             return false;
         }
 
-        auto fullnodes            = ParseBootstrapPeers( bootstrap_fullnodes_, "fullnode" );
-        bootstrap_fullnode_infos_ = std::move( fullnodes.infos );
-        bootstrap_fullnode_ids_   = std::move( fullnodes.ids );
-
-        auto peers            = ParseBootstrapPeers( bootstrap_peers_, "peer" );
-        bootstrap_peer_infos_ = std::move( peers.infos );
-        bootstrap_peer_ids_   = std::move( peers.ids );
+        bootstrap_dial_peers_ = ParseBootstrapPeers();
 
         // Port resolution priority (Doxygen: see InitNetwork declaration):
         //   1. pubsub_port (string override from network_config.json) -> settings.config_port
@@ -3059,7 +3061,7 @@ namespace sgns
 
         auto weak_self = weak_from_this();
         pubsub_->GetAsioContext()->post(
-            [weak_self, peer = std::move( peer ), peer_info = std::move( peer_info ), attempt]()
+            [weak_self, peer = std::move( peer ), peer_info = std::move( peer_info ), attempt]() mutable
             {
                 auto strong = weak_self.lock();
                 if ( !strong || strong->shutdown_started_.load() )
@@ -3067,10 +3069,12 @@ namespace sgns
                     return;
                 }
 
-                const bool is_bootstrap = strong->bootstrap_fullnode_ids_.count( peer_info.id ) ||
-                                          strong->bootstrap_peer_ids_.count( peer_info.id );
+                const auto &peers        = strong->bootstrap_dial_peers_;
+                const auto  bootstrap    = peers.index.find( peer_info.id );
+                const bool  is_bootstrap = bootstrap != peers.index.end();
                 if ( is_bootstrap && attempt == 0 )
                 {
+                    peer_info = peers.infos[bootstrap->second];
                     // Reserve the peer through the initial dial and its retries.
                     std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
                     if ( strong->shutdown_started_.load() ||
@@ -3090,27 +3094,30 @@ namespace sgns
                             return;
                         }
 
-                        if ( is_bootstrap )
-                        {
-                            std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
-                            if ( result )
-                            {
-                                strong->reconnect_attempts_.erase( peer_info.id );
-                            }
-                            else if ( auto it = strong->reconnect_attempts_.find( peer_info.id );
-                                      it != strong->reconnect_attempts_.end() )
-                            {
-                                it->second = attempt + 1;
-                            }
-                        }
-
                         if ( result )
                         {
                             strong->node_logger_->debug( "Connected to peer {}", peer_info.id.toBase58() );
                             // Register only after the transport is connected. Otherwise
                             // GossipSub joins the failed dial and bans the peer for a minute.
-                            strong->pubsub_->AddPeers( { peer } );
+                            if ( is_bootstrap )
+                            {
+                                strong->OnBootstrapConnected( peer_info );
+                            }
+                            else
+                            {
+                                strong->pubsub_->AddPeers( { peer } );
+                            }
                             return;
+                        }
+
+                        if ( is_bootstrap )
+                        {
+                            std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
+                            if ( auto it = strong->reconnect_attempts_.find( peer_info.id );
+                                 it != strong->reconnect_attempts_.end() )
+                            {
+                                it->second = attempt + 1;
+                            }
                         }
 
                         const auto retry_attempt = std::min( attempt, 10u );
@@ -5557,7 +5564,7 @@ namespace sgns
         {
             return;
         }
-        if ( bootstrap_fullnode_ids_.empty() && bootstrap_peer_ids_.empty() )
+        if ( bootstrap_dial_peers_.infos.empty() )
         {
             node_logger_->debug( "No bootstrap peers configured, skipping reconnect subscription" );
             return;
@@ -5574,20 +5581,16 @@ namespace sgns
                         {
                             return;
                         }
-                        bool is_bootstrap = strong->bootstrap_fullnode_ids_.count( peer_id ) ||
-                                            strong->bootstrap_peer_ids_.count( peer_id );
-                        if ( is_bootstrap )
+                        if ( strong->bootstrap_dial_peers_.index.count( peer_id ) )
                         {
-                            const char *kind = strong->bootstrap_fullnode_ids_.count( peer_id ) ? "fullnode" : "peer";
-                            strong->node_logger_->info( "Bootstrap {} {} disconnected", kind, peer_id.toBase58() );
+                            strong->node_logger_->info( "Bootstrap peer {} disconnected", peer_id.toBase58() );
                             strong->ScheduleBootstrapReconnect( peer_id );
                         }
                     }
                 } ) );
 
-        node_logger_->info( "Subscribed to disconnect events for {} bootstrap fullnode(s) + {} peer(s)",
-                            bootstrap_fullnode_ids_.size(),
-                            bootstrap_peer_ids_.size() );
+        node_logger_->info( "Subscribed to disconnect events for {} bootstrap peer(s)",
+                            bootstrap_dial_peers_.infos.size() );
     }
 
     void GeniusNode::StartBootstrapHealthCheck()
@@ -5597,16 +5600,15 @@ namespace sgns
         {
             return;
         }
-        if ( bootstrap_fullnode_infos_.empty() && bootstrap_peer_infos_.empty() )
+        if ( bootstrap_dial_peers_.infos.empty() )
         {
             node_logger_->debug( "No bootstrap peers to health-check" );
             return;
         }
         ScheduleNextHealthCheckLocked();
-        node_logger_->info( "Bootstrap health check started (interval: {}s, tracking {} fullnodes + {} peers)",
+        node_logger_->info( "Bootstrap health check started (interval: {}s, tracking {} peers)",
                             reconnect_config_.health_check_interval.count(),
-                            bootstrap_fullnode_infos_.size(),
-                            bootstrap_peer_infos_.size() );
+                            bootstrap_dial_peers_.infos.size() );
     }
 
     void GeniusNode::ScheduleNextHealthCheckLocked()
@@ -5673,20 +5675,16 @@ namespace sgns
         }
 
         using Connectedness = libp2p::Host::Connectedness;
-        for ( const auto &infos : { &bootstrap_fullnode_infos_, &bootstrap_peer_infos_ } )
+        for ( const auto &peer_info : bootstrap_dial_peers_.infos )
         {
-            for ( const auto &peer_info : *infos )
+            const auto connectedness = HostConnectedness( peer_info );
+            if ( connectedness != Connectedness::CONNECTED )
             {
-                const auto connectedness = HostConnectedness( peer_info );
-                if ( connectedness != Connectedness::CONNECTED )
-                {
-                    const char *state = connectedness == Connectedness::CAN_CONNECT       ? "CAN_CONNECT"
-                                        : connectedness == Connectedness::CAN_NOT_CONNECT ? "CAN_NOT_CONNECT"
-                                                                                          : "NOT_CONNECTED";
-                    node_logger_->debug( "Health check: bootstrap peer {} is {}", peer_info.id.toBase58(), state );
-
-                    ScheduleBootstrapReconnect( peer_info.id );
-                }
+                const char *state = connectedness == Connectedness::CAN_CONNECT       ? "CAN_CONNECT"
+                                    : connectedness == Connectedness::CAN_NOT_CONNECT ? "CAN_NOT_CONNECT"
+                                                                                      : "NOT_CONNECTED";
+                node_logger_->debug( "Health check: bootstrap peer {} is {}", peer_info.id.toBase58(), state );
+                ScheduleBootstrapReconnect( peer_info.id );
             }
         }
 
@@ -5751,6 +5749,22 @@ namespace sgns
             delay );
     }
 
+    void GeniusNode::OnBootstrapConnected( const libp2p::peer::PeerInfo &peer )
+    {
+        {
+            std::lock_guard<std::mutex> lock( reconnect_mutex_ );
+            reconnect_attempts_.erase( peer.id );
+        }
+
+        // Gossip may have forgotten the peer while it was offline.
+        std::vector<std::string> addresses;
+        for ( const auto &address : peer.addresses )
+        {
+            addresses.emplace_back( address.getStringAddress() );
+        }
+        pubsub_->AddPeers( addresses );
+    }
+
     void GeniusNode::DoReconnectToBootstrapPeer( const libp2p::peer::PeerId &peer_id )
     {
         if ( shutdown_started_.load() )
@@ -5758,25 +5772,8 @@ namespace sgns
             return;
         }
 
-        // Find the PeerInfo for this peer_id (search fullnodes then peers)
-        const libp2p::peer::PeerInfo *peer_info_ptr = nullptr;
-        for ( const auto &infos : { &bootstrap_fullnode_infos_, &bootstrap_peer_infos_ } )
-        {
-            for ( const auto &info : *infos )
-            {
-                if ( info.id == peer_id )
-                {
-                    peer_info_ptr = &info;
-                    break;
-                }
-            }
-            if ( peer_info_ptr )
-            {
-                break;
-            }
-        }
-
-        if ( !peer_info_ptr )
+        const auto it = bootstrap_dial_peers_.index.find( peer_id );
+        if ( it == bootstrap_dial_peers_.index.end() )
         {
             node_logger_->error( "Cannot reconnect: PeerInfo not found for {}", peer_id.toBase58() );
             std::lock_guard<std::mutex> lock( reconnect_mutex_ );
@@ -5784,13 +5781,13 @@ namespace sgns
             return;
         }
 
-        auto connectedness = HostConnectedness( *peer_info_ptr );
+        const auto &peer_info     = bootstrap_dial_peers_.infos[it->second];
+        const auto  connectedness = HostConnectedness( peer_info );
         if ( connectedness == libp2p::Host::Connectedness::CONNECTED )
         {
             node_logger_->info( "Bootstrap fullnode {} already connected, resetting attempt counter",
                                 peer_id.toBase58() );
-            std::lock_guard<std::mutex> lock( reconnect_mutex_ );
-            reconnect_attempts_.erase( peer_id );
+            OnBootstrapConnected( peer_info );
             return;
         }
 
@@ -5805,17 +5802,15 @@ namespace sgns
                                                                         true };
 
         pubsub_->GetHost()->getNetwork().getDialer().dial(
-            *peer_info_ptr,
-            [weak_self, peer_id]( auto result )
+            peer_info,
+            [weak_self, peer = peer_info]( auto result )
             {
-                if ( auto strong = weak_self.lock() )
+                if ( auto strong = weak_self.lock(); strong && !strong->shutdown_started_.load() )
                 {
+                    const auto &peer_id = peer.id;
                     if ( result.has_value() )
                     {
-                        {
-                            std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
-                            strong->reconnect_attempts_.erase( peer_id );
-                        }
+                        strong->OnBootstrapConnected( peer );
                         strong->node_logger_->info( "Successfully reconnected to bootstrap fullnode {}",
                                                     peer_id.toBase58() );
                     }
