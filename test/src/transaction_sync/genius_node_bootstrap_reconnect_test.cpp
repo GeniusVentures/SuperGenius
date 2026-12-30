@@ -318,6 +318,27 @@ namespace sgns
         ASSERT_NO_FATAL_FAILURE( WaitForBootstrapConnection() );
     }
 
+    TEST_F( GeniusNodeBootstrapReconnectTest, AddPeerDialsNewAddressWhileBootstrapRetryIsPending )
+    {
+        ASSERT_NO_FATAL_FAILURE( CreateClient( 60, {}, { UnreachableAddress( bootstrap_peer_->id ) } ) );
+        GeniusNodeTestAccess::PerformHealthCheck( client_node_ );
+        // The retry of the configured (unreachable) address is due in 60s.
+        const auto pending = GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ );
+        ASSERT_EQ( pending, 1u );
+
+        client_node_->AddPeer( bootstrap_address_ );
+        ASSERT_NO_FATAL_FAILURE( test::assertWaitForCondition(
+            [&]()
+            {
+                return ConnectednessOnHostThread( client_node_, *bootstrap_peer_ ) ==
+                       libp2p::Host::Connectedness::CONNECTED;
+            },
+            std::chrono::seconds( 20 ),
+            "AddPeer did not connect to the new bootstrap address while a retry was pending" ) );
+        // The pending chain is untouched: still exactly one, same count.
+        EXPECT_EQ( GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ ), pending );
+    }
+
     TEST_F( GeniusNodeBootstrapReconnectTest, HealthCheckSkipsOwnPeerId )
     {
         ASSERT_NO_FATAL_FAILURE( CreateClient( 60, {} ) );

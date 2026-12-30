@@ -95,6 +95,15 @@ namespace
         }
     }
 
+    bool HasOnlyAddressesOf( const libp2p::peer::PeerInfo &peer, const libp2p::peer::PeerInfo &other )
+    {
+        const auto &known = other.addresses;
+        return std::all_of( peer.addresses.begin(),
+                            peer.addresses.end(),
+                            [&known]( const auto &address )
+                            { return std::find( known.begin(), known.end(), address ) != known.end(); } );
+    }
+
     uint16_t GenerateRandomPort( uint16_t base, const std::string &seed )
     {
         if ( base == 0 )
@@ -3086,9 +3095,13 @@ namespace sgns
                     return;
                 }
 
+                // Only a dial of the configured addresses joins the one reserved chain. A
+                // caller that brings a new address dials it now as a plain peer, because the
+                // reservation below would drop that address while a bootstrap retry is pending.
                 const auto &peers        = strong->bootstrap_dial_peers_;
                 const auto  bootstrap    = peers.index.find( peer_info.id );
-                const bool  is_bootstrap = bootstrap != peers.index.end();
+                const bool  is_bootstrap = bootstrap != peers.index.end() &&
+                                          HasOnlyAddressesOf( peer_info, peers.infos[bootstrap->second] );
                 if ( is_bootstrap && attempt == 0 )
                 {
                     AppendMissingAddresses( peer_info, peers.infos[bootstrap->second] );
