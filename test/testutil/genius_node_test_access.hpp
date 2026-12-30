@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "account/BurnConfig.hpp"
@@ -45,6 +46,28 @@ namespace sgns
         static double BootstrapBackgroundMultiplier( const std::shared_ptr<GeniusNode> &node )
         {
             return node ? node->reconnect_config_.background_multiplier : 0.0;
+        }
+
+        static void StartBootstrapHealthCheck( const std::shared_ptr<GeniusNode> &node )
+        {
+            node->StartBootstrapHealthCheck();
+        }
+
+        static void PerformHealthCheck( const std::shared_ptr<GeniusNode> &node )
+        {
+            node->PerformHealthCheck();
+        }
+
+        static void ClearBootstrapReconnectAttempts( const std::shared_ptr<GeniusNode> &node )
+        {
+            std::lock_guard<std::mutex> lock( node->reconnect_mutex_ );
+            node->reconnect_attempts_.clear();
+        }
+
+        static unsigned SoleBootstrapReconnectAttempt( const std::shared_ptr<GeniusNode> &node )
+        {
+            std::lock_guard<std::mutex> lock( node->reconnect_mutex_ );
+            return node->reconnect_attempts_.size() == 1 ? node->reconnect_attempts_.begin()->second : 0u;
         }
 
         /// "private_network_id" retained by InitNetwork (empty = public node). No public getter
