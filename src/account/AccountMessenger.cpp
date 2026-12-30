@@ -108,7 +108,12 @@ namespace sgns
 
     void AccountMessenger::Stop()
     {
-        stop_worker_.store( true );
+        {
+            // Flag changes under the worker's wait mutex so the notify below
+            // cannot land between its predicate check and its sleep.
+            std::lock_guard lock( queue_mutex_ );
+            stop_worker_.store( true );
+        }
         queue_cv_.notify_one();
         if ( worker_thread_.joinable() )
         {

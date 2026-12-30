@@ -24,10 +24,12 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <ipfs_pubsub/gossip_pubsub.hpp>
@@ -48,6 +50,11 @@ namespace
 
     /// The requested hash: any string -- the responder's map lookup misses it.
     constexpr char kPrunedTxHash[] = "0000pruned-tx-hash-0000";
+
+    /// Start/stop race cycles, and the per-cycle bound that turns a lost
+    /// wakeup (Stop() stuck in its join) into a failed test.
+    constexpr int                  kStopCycles = 200;
+    constexpr std::chrono::seconds kStopLimit{ 2 };
 } // namespace
 
 /**
@@ -225,5 +232,47 @@ TEST_F( AccountMessengerPrunedServingTest, PrunedTxRequestIsAnsweredWithEmptySig
         std::lock_guard lock( callback_mutex );
         ASSERT_TRUE( callback_result.has_value() );
         EXPECT_TRUE( callback_result->has_error() );
+    }
+}
+
+/**
+ * A notify that lands between the worker's predicate check and its sleep is
+ * lost, and Stop() then blocks in its join. Stop() runs on its own thread so
+ * that a hang fails the test instead of blocking the run.
+ */
+TEST_F( AccountMessengerPrunedServingTest, StopRightAfterStartReturnsAtOnce )
+{
+    using sgns::AccountMessenger;
+
+    AccountMessenger::InterfaceMethods methods;
+    methods.get_local_nonce_ = []( const std::string & ) -> outcome::result<uint64_t>
+    { return outcome::success( uint64_t{ 0 } ); };
+    methods.sign_ = []( std::vector<uint8_t> data ) -> outcome::result<std::vector<uint8_t>>
+    { return outcome::success( std::move( data ) ); };
+    methods.verify_signature_ =
+        []( const std::string &, const std::string &, std::vector<uint8_t> ) -> outcome::result<bool>
+    { return outcome::success( true ); };
+
+    for ( int cycle = 0; cycle < kStopCycles; ++cycle )
+    {
+        auto messenger = AccountMessenger::New( kRequesterAddress, pubs_, methods );
+        ASSERT_TRUE( messenger ) << "cycle " << cycle;
+        std::promise<void> done;
+        auto               done_future = done.get_future();
+        std::thread        stopper(
+            []( std::shared_ptr<AccountMessenger> owned, std::promise<void> finished )
+            {
+                owned->Stop();
+                owned.reset();
+                finished.set_value();
+            },
+            std::move( messenger ),
+            std::move( done ) );
+        if ( done_future.wait_for( kStopLimit ) != std::future_status::ready )
+        {
+            stopper.detach();
+            FAIL() << "Stop() right after New() did not return within the limit on cycle " << cycle;
+        }
+        stopper.join();
     }
 }
