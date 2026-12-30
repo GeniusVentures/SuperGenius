@@ -2848,6 +2848,7 @@ namespace sgns
         {
             std::lock_guard<std::mutex> lock( reconnect_mutex_ );
             health_check_handle_.reset();
+            reconnect_attempts_.clear();
         }
 
         if ( gc_timer_ )
@@ -3066,14 +3067,41 @@ namespace sgns
                     return;
                 }
 
+                const bool is_bootstrap = strong->bootstrap_fullnode_ids_.count( peer_info.id ) ||
+                                          strong->bootstrap_peer_ids_.count( peer_info.id );
+                if ( is_bootstrap && attempt == 0 )
+                {
+                    // Reserve the peer through the initial dial and its retries.
+                    std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
+                    if ( strong->shutdown_started_.load() ||
+                         !strong->reconnect_attempts_.try_emplace( peer_info.id, 0u ).second )
+                    {
+                        return;
+                    }
+                }
+
                 strong->pubsub_->GetHost()->connect(
                     peer_info,
-                    [weak_self, peer, peer_info, attempt]( auto result ) mutable
+                    [weak_self, peer, peer_info, attempt, is_bootstrap]( auto result ) mutable
                     {
                         auto strong = weak_self.lock();
                         if ( !strong || strong->shutdown_started_.load() )
                         {
                             return;
+                        }
+
+                        if ( is_bootstrap )
+                        {
+                            std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
+                            if ( result )
+                            {
+                                strong->reconnect_attempts_.erase( peer_info.id );
+                            }
+                            else if ( auto it = strong->reconnect_attempts_.find( peer_info.id );
+                                      it != strong->reconnect_attempts_.end() )
+                            {
+                                it->second = attempt + 1;
+                            }
                         }
 
                         if ( result )
@@ -5551,19 +5579,8 @@ namespace sgns
                         if ( is_bootstrap )
                         {
                             const char *kind = strong->bootstrap_fullnode_ids_.count( peer_id ) ? "fullnode" : "peer";
-                            strong->node_logger_->info( "Bootstrap {} {} disconnected, scheduling reconnect",
-                                                        kind,
-                                                        peer_id.toBase58() );
-                            unsigned attempt = 0;
-                            {
-                                std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
-                                auto                        it = strong->reconnect_attempts_.find( peer_id );
-                                if ( it != strong->reconnect_attempts_.end() )
-                                {
-                                    attempt = it->second;
-                                }
-                            }
-                            strong->ScheduleBootstrapReconnect( peer_id, attempt );
+                            strong->node_logger_->info( "Bootstrap {} {} disconnected", kind, peer_id.toBase58() );
+                            strong->ScheduleBootstrapReconnect( peer_id );
                         }
                     }
                 } ) );
@@ -5655,31 +5672,20 @@ namespace sgns
             return;
         }
 
-        // Check both fullnodes and peers
+        using Connectedness = libp2p::Host::Connectedness;
         for ( const auto &infos : { &bootstrap_fullnode_infos_, &bootstrap_peer_infos_ } )
         {
             for ( const auto &peer_info : *infos )
             {
-                auto connectedness = HostConnectedness( peer_info );
-                if ( connectedness == libp2p::Host::Connectedness::NOT_CONNECTED ||
-                     connectedness == libp2p::Host::Connectedness::CAN_NOT_CONNECT )
+                const auto connectedness = HostConnectedness( peer_info );
+                if ( connectedness != Connectedness::CONNECTED )
                 {
-                    node_logger_->debug( "Health check: bootstrap peer {} is {}",
-                                         peer_info.id.toBase58(),
-                                         connectedness == libp2p::Host::Connectedness::NOT_CONNECTED
-                                             ? "NOT_CONNECTED"
-                                             : "CAN_NOT_CONNECT" );
+                    const char *state = connectedness == Connectedness::CAN_CONNECT       ? "CAN_CONNECT"
+                                        : connectedness == Connectedness::CAN_NOT_CONNECT ? "CAN_NOT_CONNECT"
+                                                                                          : "NOT_CONNECTED";
+                    node_logger_->debug( "Health check: bootstrap peer {} is {}", peer_info.id.toBase58(), state );
 
-                    unsigned attempt = 0;
-                    {
-                        std::lock_guard<std::mutex> lock( reconnect_mutex_ );
-                        auto                        it = reconnect_attempts_.find( peer_info.id );
-                        if ( it != reconnect_attempts_.end() )
-                        {
-                            attempt = it->second;
-                        }
-                    }
-                    ScheduleBootstrapReconnect( peer_info.id, attempt );
+                    ScheduleBootstrapReconnect( peer_info.id );
                 }
             }
         }
@@ -5691,11 +5697,21 @@ namespace sgns
         }
     }
 
-    void GeniusNode::ScheduleBootstrapReconnect( const libp2p::peer::PeerId &peer_id, unsigned attempt )
+    void GeniusNode::ScheduleBootstrapReconnect( const libp2p::peer::PeerId &peer_id, bool retry )
     {
-        if ( shutdown_started_.load() )
+        unsigned attempt;
         {
-            return;
+            std::lock_guard<std::mutex> lock( reconnect_mutex_ );
+            if ( shutdown_started_.load() )
+            {
+                return;
+            }
+            auto [it, inserted] = reconnect_attempts_.try_emplace( peer_id, 0u );
+            if ( !inserted && !retry )
+            {
+                return;
+            }
+            attempt = it->second++;
         }
 
         // Calculate exponential backoff: base_delay * 2^attempt, capped at max_delay
@@ -5705,12 +5721,6 @@ namespace sgns
             delay_sec = reconnect_config_.max_delay.count();
         }
         auto delay = std::chrono::seconds( delay_sec );
-
-        // Update attempt counter
-        {
-            std::lock_guard<std::mutex> lock( reconnect_mutex_ );
-            reconnect_attempts_[peer_id] = attempt + 1;
-        }
 
         node_logger_->info( "Scheduling reconnect to bootstrap fullnode {} in {}s (attempt {})",
                             peer_id.toBase58(),
@@ -5723,6 +5733,10 @@ namespace sgns
             {
                 if ( auto strong = weak_self.lock() )
                 {
+                    if ( strong->shutdown_started_.load() )
+                    {
+                        return;
+                    }
                     // DialerImpl is shared with GossipSub and is not thread-safe.
                     strong->pubsub_->GetAsioContext()->post(
                         [weak_self, peer_id]()
@@ -5765,6 +5779,8 @@ namespace sgns
         if ( !peer_info_ptr )
         {
             node_logger_->error( "Cannot reconnect: PeerInfo not found for {}", peer_id.toBase58() );
+            std::lock_guard<std::mutex> lock( reconnect_mutex_ );
+            reconnect_attempts_.erase( peer_id );
             return;
         }
 
@@ -5796,26 +5812,19 @@ namespace sgns
                 {
                     if ( result.has_value() )
                     {
+                        {
+                            std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
+                            strong->reconnect_attempts_.erase( peer_id );
+                        }
                         strong->node_logger_->info( "Successfully reconnected to bootstrap fullnode {}",
                                                     peer_id.toBase58() );
-                        std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
-                        strong->reconnect_attempts_.erase( peer_id );
                     }
                     else
                     {
                         strong->node_logger_->warn( "Reconnect to bootstrap fullnode {} failed: {}",
                                                     peer_id.toBase58(),
                                                     result.error().message() );
-                        unsigned attempt = 0;
-                        {
-                            std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
-                            auto                        it = strong->reconnect_attempts_.find( peer_id );
-                            if ( it != strong->reconnect_attempts_.end() )
-                            {
-                                attempt = it->second;
-                            }
-                        }
-                        strong->ScheduleBootstrapReconnect( peer_id, attempt );
+                        strong->ScheduleBootstrapReconnect( peer_id, /*retry=*/true );
                     }
                 }
             },

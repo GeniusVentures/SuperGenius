@@ -1668,7 +1668,7 @@ namespace sgns
         /**
          * @brief Schedule a reconnection attempt with exponential backoff
          */
-        void ScheduleBootstrapReconnect( const libp2p::peer::PeerId &peer_id, unsigned attempt );
+        void ScheduleBootstrapReconnect( const libp2p::peer::PeerId &peer_id, bool retry = false );
 
         /**
          * @brief Perform the actual reconnection to a bootstrap peer

@@ -4,7 +4,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include <boost/asio/post.hpp>
 #include "testutil/genius_node_test_access.hpp"
@@ -132,6 +131,7 @@ namespace sgns
             // node is recreated, so the identity -- and now the port -- are stable.
             bootstrap_address_ = full_node_->GetPubSub()->GetInterfaceAddress();
             ASSERT_FALSE( bootstrap_address_.empty() );
+            ASSERT_NE( bootstrap_address_.find( "/tcp/" ), std::string::npos );
             // Fails loudly if the pubsub_port override ever regresses and the node silently
             // falls back to an ephemeral port, which is what made this test flaky.
             ASSERT_EQ( full_node_->GetPubsubPort(), kBootstrapPubsubPort );
@@ -141,7 +141,10 @@ namespace sgns
             // cannot retake the port (never reaches READY). Same pattern as 2fc30a78e.
             sgns::GeniusNodeTestAccess::StopNode( full_node_ );
             full_node_.reset();
+        }
 
+        void StartClient( unsigned reconnect_delay_sec )
+        {
             std::filesystem::create_directories( client_config_.BaseWritePath );
             {
                 std::ofstream config( client_config_.BaseWritePath + "bridge_chains_config.json" );
@@ -162,13 +165,37 @@ namespace sgns
                 std::ofstream config( client_config_.BaseWritePath + "network_config.json" );
                 ASSERT_TRUE( config.good() );
                 config << "{ \"port_seed\": 0, \"auto_dht\": false, \"upnp_enabled\": false, "
-                          "\"bootstrap_reconnect_base_delay_sec\": 1, \"bootstrap_reconnect_max_delay_sec\": 1, "
-                          "\"bootstrap_health_check_interval_sec\": 1, "
+                       << "\"bootstrap_reconnect_base_delay_sec\": " << reconnect_delay_sec << ", "
+                       << "\"bootstrap_reconnect_max_delay_sec\": " << reconnect_delay_sec << ", "
+                       << "\"bootstrap_health_check_interval_sec\": 1, "
                           "\"bootstrap_health_check_disconnected_interval_sec\": 1 }";
             }
 
             client_node_ = GeniusNode::New( client_config_, FromPrivateKey{ std::string( CLIENT_PRIVATE_KEY ) } );
             ASSERT_TRUE( client_node_ );
+            ASSERT_NO_FATAL_FAILURE( sgns::test::assertWaitForCondition(
+                [&]() { return GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ ) == 1u; },
+                std::chrono::seconds( 20 ),
+                "initial bootstrap dial did not fail" ) );
+        }
+
+        void WaitForHealthCheckReconnect()
+        {
+            // The initial dial's retry cannot run within the three-second test window.
+            ASSERT_NO_FATAL_FAILURE( StartClient( 60 ) );
+            GeniusNodeTestAccess::PerformHealthCheck( client_node_ );
+            ASSERT_EQ( GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ ), 1u );
+            GeniusNodeTestAccess::ClearBootstrapReconnectAttempts( client_node_ );
+            ASSERT_NO_FATAL_FAILURE( sgns::test::assertWaitForCondition(
+                [&]()
+                {
+                    GeniusNodeTestAccess::StartBootstrapHealthCheck( client_node_ );
+                    return GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ ) != 0;
+                },
+                std::chrono::seconds( 3 ),
+                "pending health check did not schedule a bootstrap reconnect",
+                nullptr,
+                std::chrono::milliseconds( 100 ) ) );
         }
 
         void TearDown() override
@@ -194,24 +221,23 @@ namespace sgns
 
     TEST_F( GeniusNodeBootstrapReconnectTest, RepeatedStartsDoNotPostponePendingHealthCheck )
     {
-        ASSERT_FALSE( GeniusNodeTestAccess::HasBootstrapReconnectAttempt( client_node_ ) );
-        GeniusNodeTestAccess::StartBootstrapHealthCheck( client_node_ );
+        ASSERT_NO_FATAL_FAILURE( WaitForHealthCheckReconnect() );
+        ASSERT_EQ( GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ ), 1u );
+    }
 
-        // Retry initialization faster than the one-second check while the only bootstrap is offline.
-        ASSERT_NO_FATAL_FAILURE( sgns::test::assertWaitForCondition(
-            [&]()
-            {
-                GeniusNodeTestAccess::StartBootstrapHealthCheck( client_node_ );
-                return GeniusNodeTestAccess::HasBootstrapReconnectAttempt( client_node_ );
-            },
-            std::chrono::seconds( 3 ),
-            "pending health check did not schedule a bootstrap reconnect",
-            nullptr,
-            std::chrono::milliseconds( 100 ) ) );
+    TEST_F( GeniusNodeBootstrapReconnectTest, RepeatedHealthChecksKeepOnePendingReconnect )
+    {
+        ASSERT_NO_FATAL_FAILURE( WaitForHealthCheckReconnect() );
+        for ( int i = 0; i < 5; ++i )
+        {
+            GeniusNodeTestAccess::PerformHealthCheck( client_node_ );
+            ASSERT_EQ( GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ ), 1u );
+        }
     }
 
     TEST_F( GeniusNodeBootstrapReconnectTest, ConnectsWhenConfiguredBootstrapStartsLateAndReconnectsAfterRestart )
     {
+        ASSERT_NO_FATAL_FAILURE( StartClient( 1 ) );
         auto multiaddress_result = libp2p::multi::Multiaddress::create( bootstrap_address_ );
         ASSERT_TRUE( multiaddress_result.has_value() );
         auto multiaddress = std::move( multiaddress_result.value() );
@@ -222,12 +248,8 @@ namespace sgns
         ASSERT_TRUE( peer_id_result.has_value() );
         const libp2p::peer::PeerInfo bootstrap_peer{ peer_id_result.value(), { multiaddress } };
 
-        // Leave the configured bootstrap offline long enough for the initial transport dial
-        // to fail. The client must retry without first handing that failure to GossipSub,
-        // which bans failed peers for one minute.
-        std::this_thread::sleep_for( std::chrono::seconds( 2 ) );
-        EXPECT_NE( ConnectednessOnHostThread( client_node_, bootstrap_peer ),
-                   libp2p::Host::Connectedness::CONNECTED );
+        EXPECT_EQ( ConnectednessOnHostThread( client_node_, bootstrap_peer ),
+                   libp2p::Host::Connectedness::CAN_CONNECT );
 
         full_node_ = GeniusNode::New( full_config_, FromPrivateKey{ std::string( FULL_NODE_PRIVATE_KEY ) } );
         ASSERT_TRUE( full_node_ );
