@@ -1440,8 +1440,8 @@ namespace sgns
          */
         NetworkSettings LoadNetworkConfig( uint16_t port_seed, NodeType node_type );
 
-        /// Collect distinct addresses per peer in configuration order, fullnodes first.
-        BootstrapPeers ParseBootstrapPeers() const;
+        /// Collect distinct addresses per remote peer in configuration order, fullnodes first.
+        BootstrapPeers ParseBootstrapPeers( const libp2p::peer::PeerId &self ) const;
 
         /**
          * @brief Derives @c base58key_, then creates and starts PubSub on @ref pubsubport_.

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -11,6 +12,7 @@
 #include <boost/dll.hpp>
 #include <boost/json.hpp>
 #include <gtest/gtest.h>
+#include <ipfs_pubsub/gossip_pubsub_topic.hpp>
 #include <libp2p/multi/multiaddress.hpp>
 #include <libp2p/peer/peer_id.hpp>
 
@@ -26,6 +28,11 @@ namespace sgns
 {
     namespace
     {
+        std::string UnreachableAddress( const libp2p::peer::PeerId &id )
+        {
+            return "/ip4/127.0.0.1/tcp/1/p2p/" + id.toBase58();
+        }
+
         /**
          * @brief Queries connectedness on the pubsub io thread that owns the host.
          *
@@ -242,6 +249,22 @@ namespace sgns
                 "client did not connect to its configured bootstrap" ) );
         }
 
+        void WaitForBootstrapGossip()
+        {
+            ipfs_pubsub::GossipPubSubTopic client( client_node_->GetPubSub(), "bootstrap-reconnect" );
+            ipfs_pubsub::GossipPubSubTopic bootstrap( full_node_->GetPubSub(), "bootstrap-reconnect" );
+            client.Subscribe( []( const auto & ) {}, true );
+            bootstrap.Subscribe( []( const auto & ) {}, true );
+            ASSERT_NO_FATAL_FAILURE( test::assertWaitForCondition(
+                [&]()
+                {
+                    const auto peers = client.getAllPeers();
+                    return std::find( peers.begin(), peers.end(), bootstrap_peer_->id ) != peers.end();
+                },
+                std::chrono::seconds( 20 ),
+                "late bootstrap did not join the gossip topic" ) );
+        }
+
         void TearDown() override
         {
             if ( client_node_ )
@@ -283,9 +306,29 @@ namespace sgns
 
     TEST_F( GeniusNodeBootstrapReconnectTest, InitialDialUsesSecondAddressForSameBootstrap )
     {
-        const auto dead = "/ip4/127.0.0.1/tcp/1/p2p/" + bootstrap_peer_->id.toBase58();
+        const auto dead = UnreachableAddress( bootstrap_peer_->id );
         ASSERT_NO_FATAL_FAILURE( CreateClient( 60, { dead, bootstrap_address_ } ) );
         ASSERT_NO_FATAL_FAILURE( WaitForBootstrapConnection() );
+    }
+
+    TEST_F( GeniusNodeBootstrapReconnectTest, AddPeerUsesNewAddressForConfiguredBootstrap )
+    {
+        ASSERT_NO_FATAL_FAILURE( CreateClient( 60, {}, { UnreachableAddress( bootstrap_peer_->id ) } ) );
+        client_node_->AddPeer( bootstrap_address_ );
+        ASSERT_NO_FATAL_FAILURE( WaitForBootstrapConnection() );
+    }
+
+    TEST_F( GeniusNodeBootstrapReconnectTest, HealthCheckSkipsOwnPeerId )
+    {
+        ASSERT_NO_FATAL_FAILURE( CreateClient( 60, {} ) );
+        const auto self = client_node_->GetPubSub()->GetHost()->getId();
+        GeniusNodeTestAccess::StopNode( client_node_ );
+        client_node_.reset();
+
+        ASSERT_NO_FATAL_FAILURE( CreateClient( 60, {}, { UnreachableAddress( self ) } ) );
+        ASSERT_EQ( client_node_->GetPubSub()->GetHost()->getId(), self );
+        GeniusNodeTestAccess::PerformHealthCheck( client_node_ );
+        EXPECT_EQ( GeniusNodeTestAccess::SoleBootstrapReconnectAttempt( client_node_ ), 0u );
     }
 
     TEST_F( GeniusNodeBootstrapReconnectTest, HealthCheckConnectsLateNetworkBootstrapPeer )
@@ -311,6 +354,7 @@ namespace sgns
         ASSERT_NO_FATAL_FAILURE( StartBootstrap() );
         ASSERT_NO_FATAL_FAILURE( sgns::test::MakeNodeReadyWithLocalTrust( client_node_ ) );
         ASSERT_NO_FATAL_FAILURE( WaitForBootstrapConnection() );
+        ASSERT_NO_FATAL_FAILURE( WaitForBootstrapGossip() );
 
         // Plain reset here, NOT StopNode: the client must OBSERVE the bootstrap going
         // offline — StopNode's immediate shutdown does not propagate a disconnect the

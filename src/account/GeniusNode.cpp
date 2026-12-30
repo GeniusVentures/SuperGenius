@@ -83,6 +83,18 @@
 
 namespace
 {
+    void AppendMissingAddresses( libp2p::peer::PeerInfo &peer, const libp2p::peer::PeerInfo &other )
+    {
+        auto &addresses = peer.addresses;
+        for ( const auto &address : other.addresses )
+        {
+            if ( std::find( addresses.begin(), addresses.end(), address ) == addresses.end() )
+            {
+                addresses.push_back( address );
+            }
+        }
+    }
+
     uint16_t GenerateRandomPort( uint16_t base, const std::string &seed )
     {
         if ( base == 0 )
@@ -2130,7 +2142,7 @@ namespace sgns
         return settings;
     }
 
-    GeniusNode::BootstrapPeers GeniusNode::ParseBootstrapPeers() const
+    GeniusNode::BootstrapPeers GeniusNode::ParseBootstrapPeers( const libp2p::peer::PeerId &self ) const
     {
         BootstrapPeers parsed;
         for ( const auto *addresses : { &bootstrap_fullnodes_, &bootstrap_peers_ } )
@@ -2143,18 +2155,18 @@ namespace sgns
                     node_logger_->warn( "Failed to parse bootstrap multiaddr: {}", addr );
                     continue;
                 }
+                if ( peer->id == self )
+                {
+                    node_logger_->debug( "Skipping local bootstrap address {}", addr );
+                    continue;
+                }
                 auto [it, inserted] = parsed.index.try_emplace( peer->id, parsed.infos.size() );
                 if ( inserted )
                 {
                     parsed.infos.push_back( std::move( *peer ) );
                     continue;
                 }
-                auto &known   = parsed.infos[it->second].addresses;
-                auto &address = peer->addresses.front();
-                if ( std::find( known.begin(), known.end(), address ) == known.end() )
-                {
-                    known.push_back( std::move( address ) );
-                }
+                AppendMissingAddresses( parsed.infos[it->second], *peer );
             }
         }
         return parsed;
@@ -2317,8 +2329,6 @@ namespace sgns
             return false;
         }
 
-        bootstrap_dial_peers_ = ParseBootstrapPeers();
-
         // Port resolution priority (Doxygen: see InitNetwork declaration):
         //   1. pubsub_port (string override from network_config.json) -> settings.config_port
         //   2. else: port_seed (constructor param, or the network_config.json "port_seed" key)
@@ -2354,6 +2364,7 @@ namespace sgns
         {
             return false;
         }
+        bootstrap_dial_peers_ = ParseBootstrapPeers( pubsub_->GetHost()->getId() );
 
         if ( settings.upnp_enabled )
         {
@@ -3069,12 +3080,18 @@ namespace sgns
                     return;
                 }
 
+                // Startup also passes the raw bootstrap_fullnodes list through AddPeer.
+                if ( peer_info.id == strong->pubsub_->GetHost()->getId() )
+                {
+                    return;
+                }
+
                 const auto &peers        = strong->bootstrap_dial_peers_;
                 const auto  bootstrap    = peers.index.find( peer_info.id );
                 const bool  is_bootstrap = bootstrap != peers.index.end();
                 if ( is_bootstrap && attempt == 0 )
                 {
-                    peer_info = peers.infos[bootstrap->second];
+                    AppendMissingAddresses( peer_info, peers.infos[bootstrap->second] );
                     // Reserve the peer through the initial dial and its retries.
                     std::lock_guard<std::mutex> lock( strong->reconnect_mutex_ );
                     if ( strong->shutdown_started_.load() ||
