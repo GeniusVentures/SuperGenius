@@ -192,6 +192,24 @@ namespace sgns
         std::string                 bootstrap_address_;
     };
 
+    TEST_F( GeniusNodeBootstrapReconnectTest, RepeatedStartsDoNotPostponePendingHealthCheck )
+    {
+        ASSERT_FALSE( GeniusNodeTestAccess::HasBootstrapReconnectAttempt( client_node_ ) );
+        GeniusNodeTestAccess::StartBootstrapHealthCheck( client_node_ );
+
+        // Retry initialization faster than the one-second check while the only bootstrap is offline.
+        ASSERT_NO_FATAL_FAILURE( sgns::test::assertWaitForCondition(
+            [&]()
+            {
+                GeniusNodeTestAccess::StartBootstrapHealthCheck( client_node_ );
+                return GeniusNodeTestAccess::HasBootstrapReconnectAttempt( client_node_ );
+            },
+            std::chrono::seconds( 3 ),
+            "pending health check did not schedule a bootstrap reconnect",
+            nullptr,
+            std::chrono::milliseconds( 100 ) ) );
+    }
+
     TEST_F( GeniusNodeBootstrapReconnectTest, ConnectsWhenConfiguredBootstrapStartsLateAndReconnectsAfterRestart )
     {
         auto multiaddress_result = libp2p::multi::Multiaddress::create( bootstrap_address_ );

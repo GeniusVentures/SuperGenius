@@ -2845,10 +2845,9 @@ namespace sgns
             catchup_watcher_->stopWatching();
         }
 
-        // Cancel bootstrap health check timer
-        if ( health_check_handle_ )
         {
-            health_check_handle_->cancel();
+            std::lock_guard<std::mutex> lock( reconnect_mutex_ );
+            health_check_handle_.reset();
         }
 
         if ( gc_timer_ )
@@ -5525,6 +5524,11 @@ namespace sgns
 
     void GeniusNode::InitBootstrapReconnect()
     {
+        // subscribe() connects the new callback before emplace() releases the old one.
+        if ( shutdown_started_.load() || bootstrap_disconnect_subscription_ )
+        {
+            return;
+        }
         if ( bootstrap_fullnode_ids_.empty() && bootstrap_peer_ids_.empty() )
         {
             node_logger_->debug( "No bootstrap peers configured, skipping reconnect subscription" );
@@ -5571,33 +5575,27 @@ namespace sgns
 
     void GeniusNode::StartBootstrapHealthCheck()
     {
+        std::lock_guard<std::mutex> lock( reconnect_mutex_ );
+        if ( shutdown_started_.load() || health_check_handle_ )
+        {
+            return;
+        }
         if ( bootstrap_fullnode_infos_.empty() && bootstrap_peer_infos_.empty() )
         {
             node_logger_->debug( "No bootstrap peers to health-check" );
             return;
         }
-        ScheduleNextHealthCheck();
+        ScheduleNextHealthCheckLocked();
         node_logger_->info( "Bootstrap health check started (interval: {}s, tracking {} fullnodes + {} peers)",
                             reconnect_config_.health_check_interval.count(),
                             bootstrap_fullnode_infos_.size(),
                             bootstrap_peer_infos_.size() );
     }
 
-    void GeniusNode::ScheduleNextHealthCheck()
+    void GeniusNode::ScheduleNextHealthCheckLocked()
     {
-        if ( shutdown_started_.load() )
-        {
-            return;
-        }
-
-        auto interval = reconnect_config_.health_check_interval;
-        {
-            std::lock_guard<std::mutex> lock( reconnect_mutex_ );
-            if ( !reconnect_attempts_.empty() )
-            {
-                interval = reconnect_config_.health_check_disconnected_interval;
-            }
-        }
+        auto interval = reconnect_attempts_.empty() ? reconnect_config_.health_check_interval
+                                                    : reconnect_config_.health_check_disconnected_interval;
 
         auto weak_self = weak_from_this();
         health_check_handle_.emplace( scheduler_->scheduleWithHandle(
@@ -5686,7 +5684,11 @@ namespace sgns
             }
         }
 
-        ScheduleNextHealthCheck();
+        std::lock_guard<std::mutex> lock( reconnect_mutex_ );
+        if ( !shutdown_started_.load() )
+        {
+            ScheduleNextHealthCheckLocked();
+        }
     }
 
     void GeniusNode::ScheduleBootstrapReconnect( const libp2p::peer::PeerId &peer_id, unsigned attempt )

@@ -1676,9 +1676,9 @@ namespace sgns
         void DoReconnectToBootstrapPeer( const libp2p::peer::PeerId &peer_id );
 
         /**
-         * @brief Schedule the next periodic health check
+         * @brief Schedule the next periodic health check with reconnect_mutex_ held.
          */
-        void ScheduleNextHealthCheck();
+        void ScheduleNextHealthCheckLocked();
 
         /**
          * @brief Perform a health check on all bootstrap fullnode connections
