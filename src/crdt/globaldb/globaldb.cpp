@@ -471,7 +471,12 @@ namespace sgns::crdt
 
     void GlobalDB::StopBackupLoop()
     {
-        stop_backup_thread_.store( true );
+        {
+            // Flag changes under the loop's wait mutex so the notify below
+            // cannot land between its predicate check and its sleep.
+            std::lock_guard<std::mutex> lock( backup_wait_mutex_ );
+            stop_backup_thread_.store( true );
+        }
         backup_wait_cv_.notify_all();
         if ( backup_thread_.joinable() )
         {
