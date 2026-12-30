@@ -517,8 +517,12 @@ namespace
                 return nullptr;
             }
 
+            // GraphSync writes to libp2p streams from its scheduler thread, and libp2p is
+            // single-threaded per host, so the scheduler has to run on the host's
+            // io_context. A private one here races yamux's WriteQueue. `io` stays for
+            // GlobalDB.
             node->scheduler = std::make_shared<libp2p::basic::SchedulerImpl>(
-                std::make_shared<libp2p::basic::AsioSchedulerBackend>( io ),
+                std::make_shared<libp2p::basic::AsioSchedulerBackend>( node->pubsub->GetAsioContext() ),
                 libp2p::basic::Scheduler::Config{ std::chrono::milliseconds( 100 ) } );
             node->graphsync_network = std::make_shared<sgns::ipfs_lite::ipfs::graphsync::Network>(
                 node->pubsub->GetHost(), node->scheduler );

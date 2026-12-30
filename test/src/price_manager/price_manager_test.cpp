@@ -19,6 +19,8 @@
 #include <HTTPTypes.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -326,14 +328,16 @@ TEST_F( LocalPriceManagerTest, ConcurrentGetQuotesAcrossThreadsAllResolve )
     // (FakePriceSource returns the same quote regardless of the requested id,
     // so every thread's result succeeds — strand serialization is the safety
     // mechanism under test, not per-id fidelity. PriceResult is not
-    // default-constructible, so each thread records its own success bool.)
-    std::vector<std::thread> threads;
-    std::vector<bool>        ok( 8, false );
+    // default-constructible, so each thread records its own success bool in
+    // its own atomic: vector<bool> packs the flags into shared words, so the
+    // concurrent writes race.)
+    std::vector<std::thread>        threads;
+    std::array<std::atomic_bool, 8> ok{};
     for ( int i = 0; i < 8; ++i )
     {
         threads.emplace_back( [&, i]() {
-            auto result  = manager.GetQuotes( { "id-" + std::to_string( i ) }, "usd" );
-            ok[i]        = static_cast<bool>( result );
+            auto result = manager.GetQuotes( { "id-" + std::to_string( i ) }, "usd" );
+            ok[i]       = static_cast<bool>( result );
         } );
     }
     for ( auto &t : threads )
@@ -370,7 +374,7 @@ TEST_F( LocalPriceManagerTest, NConcurrentRequestsCollapseIntoOneCall )
     // one {ethereum, tether}, one {cardano}. The window must collapse them
     // into exactly ONE tier call covering the 4-id union (LPM-02).
     std::vector<std::thread> threads;
-    std::vector<bool>        ok( 4, false );
+    std::array<std::atomic_bool, 4> ok{};
     std::vector<size_t>      counts( 4, 0 );
     threads.emplace_back( [&]() {
         auto r  = manager.GetQuotes( { "bitcoin", "ethereum" }, "usd" );
